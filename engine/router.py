@@ -91,6 +91,128 @@ def _is_bps_url(url):
     except Exception:
         return False
 
+def _try_bps_api(
+    url,
+    tahun,
+    instruction,
+    description=None,
+    nama_indikator=None,
+):
+    """
+    Prioritas pengambilan data tabel statistik BPS melalui Web API.
+    """
+
+    if not _is_bps_url(url):
+        return None
+
+    path = urlparse(str(url or "")).path.lower()
+
+    if "/statistics-table/" not in path:
+        return None
+
+    try:
+        from sources.bps_api import BPSAPI
+        from sources.bps_normalizer import normalize_dynamic_data
+
+        print("    [BPS-API] Memulai pengambilan data melalui API...")
+
+        client = BPSAPI()
+
+        # 1. Tentukan nama indikator terlebih dahulu.
+        keyword = (
+            str(nama_indikator or "").strip()
+            or str(description or "").strip()
+        )
+
+        if not keyword:
+            print("    [BPS-API] Nama indikator kosong.")
+            return None
+
+        # 2. Tentukan satuan tujuan.
+        target_unit = None
+
+        if "rp juta" in keyword.casefold():
+            target_unit = "Juta Rupiah/Orang/Tahun"
+
+        # 3. Cari indikator melalui katalog BPS.
+        print(f"    [BPS-API] Mencari indikator: {keyword}")
+
+        result = client.fetch_indicator(
+            keyword=keyword,
+            year=str(tahun),
+        )
+
+        indicator = result["indicator"]
+        variable_id = result["var_id"]
+        period_id = result["th_id"]
+
+        # 4. Normalisasi data.
+        records = normalize_dynamic_data(
+            result["data"],
+            target_regions=instruction.target_wilayahs,
+            target_unit=target_unit,
+        )  
+        
+        if not records:
+            print("    [BPS-API] Tidak ada data sesuai wilayah.")
+            return None
+
+        # 3. Bentuk dictionary sesuai kontrak ExtractionResult.
+        values = {}
+
+        for record in records:
+            region = str(record.get("region") or "").strip()
+            value = record.get("value")
+
+            if region and value is not None:
+                values[region] = value
+
+        if not values:
+            print("    [BPS-API] Hasil normalisasi kosong.")
+            return None
+
+        unit = (
+            result.get("unit")
+            or indicator.get("unit")
+            or ""
+        )
+
+        print(
+            f"    [BPS-API] Normalisasi berhasil: "
+            f"{len(values)} wilayah"
+        )
+
+        return ExtractionResult(
+            status=STATUS_SUKSES,
+            value=values,
+            confidence=0.98,
+            source_type="bps_api",
+            message=(
+                f"Data {indicator.get('title', keyword)} "
+                f"tahun {tahun} berhasil diambil melalui BPS API."
+            ),
+            evidence=[
+                f"source=BPS_API",
+                f"domain_id={result.get('domain_id')}",
+                f"var_id={variable_id}",
+                f"th_id={period_id}",
+                f"period={result.get('period')}",
+                f"unit={unit}",
+                f"rows={len(values)}",
+            ],
+        )
+
+    except Exception as error:
+        # API gagal tidak boleh menghentikan proses scraping.
+        # Router akan melanjutkan ke fallback BPS Table.
+        print(
+            f"    [BPS-API] Gagal: "
+            f"{type(error).__name__}: {error}"
+        )
+        print("    [BPS-API] Melanjutkan ke fallback BPS Table.")
+
+        return None
+
 
 def _is_brin_url(url):
     """Deteksi domain BRIN untuk menjalankan parser sumber sebelum heuristik."""
@@ -348,6 +470,26 @@ def scrape_source_auto(
         default_wilayah=wilayah,
         cakupan_wilayah=cakupan_wilayah,
     )
+
+    # ======================================================
+    # PRIORITAS 1: BPS WEB API
+    # ======================================================
+
+    if _is_bps_url(url):
+        bps_api_result = _try_bps_api(
+            url=url,
+            tahun=tahun,
+            instruction=instruction,
+            description=description,
+            nama_indikator=nama_indikator,
+        )
+
+        if (
+            bps_api_result is not None
+            and bps_api_result.status == STATUS_SUKSES
+            and bps_api_result.value
+        ):
+            return bps_api_result
 
     # Untuk halaman BPS: selalu bawa ?year=<tahun> supaya payload
     # benar-benar data tahun yang diminta (bukan tahun default).

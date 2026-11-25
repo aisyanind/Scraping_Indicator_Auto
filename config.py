@@ -4,7 +4,21 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 load_dotenv()
+# ==========================================
+# BPS WEB API CONFIGURATION
+# ==========================================
 
+BPS_API_KEY = os.getenv("BPS_API_KEY", "").strip()
+
+BPS_API_BASE_URL = os.getenv(
+    "BPS_API_BASE_URL",
+    "https://webapi.bps.go.id/v1/api"
+).rstrip("/")
+
+BPS_DEFAULT_DOMAIN = "6300"
+
+BPS_API_TIMEOUT = 30
+BPS_API_MAX_RETRIES = 3
 APPS_SCRIPT_URL = os.getenv("APPS_SCRIPT_URL", "").strip()
 APPS_SCRIPT_TOKEN = os.getenv("APPS_SCRIPT_TOKEN", "").strip()
 

@@ -1,10 +1,13 @@
 
+import base64
+import binascii
 import json
 import os
 import re
 import time
 from difflib import SequenceMatcher
 from pathlib import Path
+from urllib.parse import unquote, urlparse
 from html import unescape
 
 import requests
@@ -154,58 +157,25 @@ class BPSAPI:
             )
 
         # ======================================
-        # 2. EXACT MATCH ALIAS
-        # ======================================
-
-        exact_aliases = [
-            item
-            for item in indicators
-            if any(
-                self.normalize_text(alias) == query
-                for alias in item.get("aliases", [])
-            )
-        ]
-
-        if len(exact_aliases) == 1:
-            return exact_aliases[0]
-
-        if len(exact_aliases) > 1:
-            candidates = [
-                item["title"] for item in exact_aliases
-            ]
-
-            raise BPSAPIError(
-                "Alias indikator memiliki beberapa kandidat. "
-                f"Perlu konfirmasi: {candidates}"
-            )
-
-        # ======================================
         # 3. FUZZY MATCHING
         # ======================================
 
         scored = []
 
         for item in indicators:
-            names = [
-                item.get("title", "")
-            ] + item.get("aliases", [])
+            # Katalog hanya menggunakan title asli dari metadata API BPS.
+            # Alias manual tidak menjadi sumber pencarian.
+            normalized = self.normalize_text(item.get("title", ""))
 
-            best_score = 0
+            if not normalized:
+                continue
 
-            for name in names:
-                normalized = self.normalize_text(name)
+            best_score = SequenceMatcher(
+                None, query, normalized
+            ).ratio()
 
-                if not normalized:
-                    continue
-
-                score = SequenceMatcher(
-                    None, query, normalized
-                ).ratio()
-
-                if query in normalized:
-                    score = max(score, 0.90)
-
-                best_score = max(best_score, score)
+            if query in normalized:
+                best_score = max(best_score, 0.90)
 
             if best_score >= threshold:
                 scored.append((best_score, item))
@@ -214,8 +184,8 @@ class BPSAPI:
 
         if not scored:
             raise BPSAPIError(
-                "Indikator tidak ditemukan dalam katalog. "
-                "Silakan tambahkan alias atau periksa nama indikator."
+                "Indikator tidak ditemukan dalam metadata katalog API BPS. "
+                "Periksa URL tabel atau judul indikator yang dimasukkan."
             )
 
         if (
@@ -233,6 +203,158 @@ class BPSAPI:
             )
 
         return scored[0][1]
+
+    @staticmethod
+    def parse_statistics_table_url(url):
+        """Parse URL tabel BPS, termasuk ID opaque yang bukan var_id langsung."""
+        parsed = urlparse(str(url or ""))
+        host = (parsed.hostname or "").lower()
+        if not (host == "bps.go.id" or host.endswith(".bps.go.id")):
+            raise BPSAPIError("URL tabel statistik BPS tidak valid: domain bukan BPS.")
+
+        segments = [part for part in parsed.path.split("/") if part]
+        try:
+            marker = segments.index("statistics-table")
+            table_type_id = segments[marker + 1]
+            encoded_id = segments[marker + 2]
+        except (ValueError, IndexError) as error:
+            raise BPSAPIError(
+                "URL tidak memiliki pola /statistics-table/<jenis>/<id>/judul."
+            ) from error
+
+        slug = ""
+        if marker + 3 < len(segments):
+            slug = unquote(segments[marker + 3]).removesuffix(".html")
+            slug = slug.replace("-", " ").replace("_", " ").strip()
+            slug = re.sub(r"\s+", " ", slug)
+
+        decoded = None
+        try:
+            padded = encoded_id + ("=" * (-len(encoded_id) % 4))
+            decoded = base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8")
+        except (ValueError, UnicodeDecodeError, binascii.Error):
+            # Sebagian URL BPS memakai identifier opaque; slug tetap dapat
+            # dipakai untuk pencocokan terhadap title metadata API.
+            decoded = None
+
+        id_parts = decoded.split("#") if decoded else []
+        variable_id = int(id_parts[0]) if id_parts and id_parts[0].isdigit() else None
+
+        return {
+            "var_id": variable_id,
+            "table_type_id": id_parts[1] if len(id_parts) > 1 else table_type_id,
+            "decoded_id": decoded,
+            "encoded_id": encoded_id,
+            "slug": slug,
+            "is_opaque": variable_id is None,
+        }
+
+    @staticmethod
+    def _title_match_score(slug, title, requested_title=""):
+        """Skor kemiripan murni antara slug URL dan title metadata API BPS.
+
+        requested_title sengaja tidak digunakan untuk indikator umum.
+        Nama indikator dari input hanya dipakai kemudian oleh normalizer
+        khusus untuk memilih kategori Industri Pengolahan.
+        """
+        slug_norm = BPSAPI.normalize_text(slug)
+        title_norm = BPSAPI.normalize_text(title)
+        if not slug_norm or not title_norm:
+            return 0.0
+
+        sequence_score = SequenceMatcher(None, slug_norm, title_norm).ratio()
+        stop = {
+            "dan", "di", "ke", "dari", "menurut", "yang", "pada",
+            "provinsi", "seri", "tahun",
+        }
+        slug_tokens = set(slug_norm.split()) - stop
+        title_tokens = set(title_norm.split()) - stop
+        overlap = slug_tokens & title_tokens
+
+        # Coverage slug diberi bobot terbesar agar istilah pembeda yang
+        # benar-benar tertulis di URL (mis. "per kapita") menentukan kandidat.
+        slug_coverage = len(overlap) / max(1, len(slug_tokens))
+        title_coverage = len(overlap) / max(1, len(title_tokens))
+
+        return (
+            0.25 * sequence_score
+            + 0.60 * slug_coverage
+            + 0.15 * title_coverage
+        )
+
+    def find_indicator_from_url(self, url, requested_title=""):
+        """Resolve metadata dari URL: var_id langsung, atau kemiripan slug URL.
+
+        requested_title dipertahankan pada signature untuk kompatibilitas,
+        tetapi tidak memengaruhi pemilihan metadata indikator umum.
+        """
+        url_info = self.parse_statistics_table_url(url)
+        if url_info.get("var_id") is not None:
+            indicator = self.find_indicator_by_id(url_info["var_id"])
+            return {**indicator, "_url_info": url_info}
+
+        slug = url_info.get("slug", "")
+        if not slug:
+            raise BPSAPIError("ID URL opaque dan slug judul tidak tersedia.")
+
+        scored = []
+        requested_norm = self.normalize_text(requested_title)
+        wants_percentage = bool(re.search(r"%|\bpersen(?:tase)?\b|\btingkat\b", str(requested_title or ""), re.I))
+        wants_count = bool(re.search(r"\bjumlah\b|\btotal\b", requested_norm))
+        for item in self.load_catalog()["indicators"]:
+            title = item.get("title", "")
+            url_score = self._title_match_score(slug, title)
+            if url_score < 0.48:
+                continue
+            score = url_score
+            if requested_norm:
+                request_score = self._title_match_score(requested_title, title)
+                score = 0.72 * url_score + 0.28 * request_score
+                title_norm = self.normalize_text(title)
+                # Use the explicit requested measure only to resolve candidates
+                # already supported by the URL slug; never use it as a URL-less alias.
+                if wants_percentage:
+                    score += 0.18 if "persentase" in title_norm or "persen" in title_norm else -0.12
+                    if "jumlah" in title_norm or "garis kemiskinan" in title_norm:
+                        score -= 0.18
+                if wants_count:
+                    score += 0.15 if "jumlah" in title_norm or "total" in title_norm else -0.10
+            scored.append((score, item))
+
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        if not scored:
+            raise BPSAPIError(
+                f"Judul URL tidak cocok dengan metadata katalog API BPS: {slug!r}."
+            )
+
+        if len(scored) > 1 and (scored[0][0] - scored[1][0]) < 0.06:
+            candidates = [item.get("title") for _, item in scored[:5]]
+            raise BPSAPIError(
+                "Judul URL masih ambigu jika hanya menggunakan metadata URL. "
+                f"Kandidat: {candidates}"
+            )
+
+        return {
+            **scored[0][1],
+            "_url_info": url_info,
+            "_title_match_score": scored[0][0],
+        }
+
+    def find_indicator_by_id(self, variable_id):
+        """Mengambil indikator berdasarkan var_id yang eksplisit."""
+        matches = [
+            item for item in self.load_catalog()["indicators"]
+            if str(item.get("var_id")) == str(variable_id)
+        ]
+        if not matches:
+            raise BPSAPIError(
+                f"var_id {variable_id} dari URL tidak ditemukan dalam katalog domain {self.domain_id}."
+            )
+        if len(matches) > 1:
+            raise BPSAPIError(
+                f"var_id {variable_id} muncul lebih dari sekali dalam katalog."
+            )
+        return matches[0]
 
     # ==========================================
     # HTTP REQUEST
@@ -385,21 +507,12 @@ class BPSAPI:
     # PROSES LENGKAP
     # ==========================================
 
-    def fetch_indicator(self, keyword, year):
-        """
-        Alur lengkap:
-        nama indikator -> katalog -> var_id
-        -> periode -> th_id -> Dynamic Table.
-        """
-
-        indicator = self.find_indicator(keyword)
-
+    def _fetch_indicator_record(self, indicator, year):
+        """Mengambil data berdasarkan satu record indikator yang sudah terverifikasi."""
         variable_id = indicator.get("var_id")
 
         if variable_id is None:
-            raise BPSAPIError(
-                "Indikator katalog tidak memiliki var_id."
-            )
+            raise BPSAPIError("Indikator katalog tidak memiliki var_id.")
 
         period = self.find_period(variable_id, year)
 
@@ -430,3 +543,19 @@ class BPSAPI:
             "unit": indicator.get("unit"),
             "data": payload,
         }
+
+
+    def fetch_indicator(self, keyword, year):
+        """Alur berbasis nama indikator; dipertahankan untuk kompatibilitas."""
+        indicator = self.find_indicator(keyword)
+        return self._fetch_indicator_record(indicator, year)
+
+    def fetch_indicator_from_url(self, url, year, requested_title=""):
+        """URL -> identitas/slug -> title metadata -> var_id -> periode -> data."""
+        indicator = self.find_indicator_from_url(
+            url, requested_title=requested_title
+        )
+        result = self._fetch_indicator_record(indicator, year)
+        result["url_info"] = indicator.get("_url_info", {})
+        result["title_match_score"] = indicator.get("_title_match_score")
+        return result

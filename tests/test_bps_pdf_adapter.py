@@ -258,76 +258,43 @@ def test_router_stops_after_search_listing_has_no_pdf(monkeypatch):
     assert result.evidence == ["pdf_candidates=0"]
 
 
-def test_router_preserves_bps_table_catalog_failure_diagnostics(monkeypatch):
+def test_router_does_not_call_retired_adapter_for_bps_table_listing(monkeypatch):
     from engine import router
     from engine.detector import SourcePayload
     from sources import bps_table_adapter
 
-    table_result = ExtractionResult(
-        status="NEED_PARSER",
-        source_type="bps_table_catalog",
-        message=(
-            "Katalog BPS termuat, tetapi baris tabel tidak memiliki teks. "
-            "Data daftar dinamis mungkin gagal dimuat."
-        ),
-        evidence=["catalog_page=true", "catalog_rows_with_text=0"],
-    )
     monkeypatch.setattr(router, "try_legacy_source", lambda **_kwargs: None)
     monkeypatch.setattr(
-        router,
-        "fetch_and_detect",
+        router, "fetch_and_detect",
         lambda _url: SourcePayload(
             url="https://kalsel.bps.go.id/id/statistics-table?subject=531",
             final_url="https://kalsel.bps.go.id/id/statistics-table?subject=531",
-            kind="html",
-            content=b"<html>Daftar tabel</html>",
-            content_type="text/html",
+            kind="html", content=b"<html>Daftar tabel</html>", content_type="text/html",
         ),
+    )
+    monkeypatch.setattr(
+        bps_table_adapter, "try_bps_table",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("retired adapter called")),
     )
     monkeypatch.setattr(router, "_try_bps_embedded_json", lambda *_args: None)
     monkeypatch.setattr(router, "_try_bps_next_data", lambda *_args: None)
-    monkeypatch.setattr(
-        bps_table_adapter,
-        "try_bps_table",
-        lambda **_kwargs: table_result,
-    )
     monkeypatch.setattr(bps_pdf_adapter, "try_bps_pdf", lambda **_kwargs: None)
-    monkeypatch.setitem(
-        router.EXTRACTORS,
-        "html",
-        lambda *_args: ExtractionResult(
-            status="NEED_PARSER",
-            source_type="html",
-            message="HTML tidak punya tabel langsung.",
-        ),
-    )
-    monkeypatch.setattr(
-        router,
-        "extract_discovery",
-        lambda *_args: ExtractionResult(
-            status="NEED_PARSER",
-            source_type="discovery",
-            message="Discovery tidak menemukan data.",
-        ),
-    )
-    monkeypatch.setattr(
-        "sources.generic_auto_extractor.try_generic_auto",
-        lambda **_kwargs: None,
-    )
+    monkeypatch.setitem(router.EXTRACTORS, "html", lambda *_args: ExtractionResult(
+        status="NEED_PARSER", source_type="html", message="HTML tidak punya tabel langsung."
+    ))
+    monkeypatch.setattr(router, "extract_discovery", lambda *_args: ExtractionResult(
+        status="NEED_PARSER", source_type="discovery", message="Discovery tidak menemukan data."
+    ))
+    monkeypatch.setattr("sources.generic_auto_extractor.try_generic_auto", lambda **_kwargs: None)
 
     result = router.scrape_source_auto(
         url="https://kalsel.bps.go.id/id/statistics-table?subject=531",
-        tahun=2025,
-        description="Kode 2.d | Pertumbuhan Ekonomi (%)",
-        wilayah="Prov. Kalimantan Selatan",
-        kode="2.d",
-        nama_indikator="Pertumbuhan Ekonomi (%)",
+        tahun=2025, description="Pertumbuhan Ekonomi (%)",
+        wilayah="Prov. Kalimantan Selatan", nama_indikator="Pertumbuhan Ekonomi (%)",
     )
-
-    assert result.source_type == "bps_table_catalog"
-    assert "BPS TABLE:" in result.message
-    assert "baris tabel tidak memiliki teks" in result.message
-    assert "catalog_rows_with_text=0" in result.evidence
+    assert result.status == "NEED_PARSER"
+    assert result.source_type == "html"
+    assert "BPS TABLE:" not in result.message
 
 
 def test_find_pdf_links_resolves_relative_bps_downloads():

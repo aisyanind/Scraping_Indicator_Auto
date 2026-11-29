@@ -118,40 +118,81 @@ def _try_bps_api(
 
         client = BPSAPI()
 
-        # 1. Tentukan nama indikator terlebih dahulu.
+        # 1. URL tabel BPS menjadi sumber identitas utama indikator.
+        #    ID Base64 pada URL didekode menjadi var_id, lalu dicocokkan
+        #    secara tepat dengan katalog metadata API BPS.
         keyword = (
             str(nama_indikator or "").strip()
             or str(description or "").strip()
         )
 
-        if not keyword:
-            print("    [BPS-API] Nama indikator kosong.")
-            return None
-
-        # 2. Tentukan satuan tujuan.
         target_unit = None
-
         if "rp juta" in keyword.casefold():
             target_unit = "Juta Rupiah/Orang/Tahun"
 
-        # 3. Cari indikator melalui katalog BPS.
-        print(f"    [BPS-API] Mencari indikator: {keyword}")
-
-        result = client.fetch_indicator(
-            keyword=keyword,
-            year=str(tahun),
-        )
+        print("    [BPS-API] Mengidentifikasi indikator dari URL tabel...")
+        try:
+            url_info = client.parse_statistics_table_url(url)
+        except Exception as url_error:
+            # Identitas indikator tetap harus berasal dari URL. Jika struktur
+            # URL tidak dapat diparse, jangan menebak var_id dari nama input.
+            print(
+                f"    [BPS-API] URL tidak dapat diparse: {url_error}. "
+                "Identifikasi berdasarkan nama input tidak dijalankan."
+            )
+            return None
+        else:
+            if url_info.get("var_id") is not None:
+                indicator_meta = client.find_indicator_by_id(url_info["var_id"])
+                print(
+                    "    [BPS-API] ID URL numerik: "
+                    f"{url_info['decoded_id']} -> var_id {url_info['var_id']}"
+                )
+                print(
+                    "    [BPS-API] Metadata katalog cocok: "
+                    f"{indicator_meta.get('title', '')}"
+                )
+            else:
+                print(
+                    "    [BPS-API] ID URL opaque; mencocokkan judul URL "
+                    "dengan metadata katalog dan nama indikator yang diminta."
+                )
+            if url_info.get("slug"):
+                print(f"    [BPS-API] Judul slug URL: {url_info['slug']}")
+            result = client.fetch_indicator_from_url(
+                url=url,
+                year=str(tahun),
+                requested_title=keyword,
+            )
 
         indicator = result["indicator"]
         variable_id = result["var_id"]
         period_id = result["th_id"]
 
         # 4. Normalisasi data.
-        records = normalize_dynamic_data(
-            result["data"],
-            target_regions=instruction.target_wilayahs,
-            target_unit=target_unit,
-        )  
+        # Kontrak bps_normalizer hanya menerima payload, target_regions,
+        # dan target_unit. Identifikasi indikator sudah diselesaikan
+        # sebelumnya oleh BPSAPI melalui URL dan metadata katalog.
+        # "Lapangan Usaha" pada vervar adalah kategori, bukan wilayah.
+        # Baca hanya agregat tahunan provinsi yang tersedia secara eksplisit.
+        if str(result["data"].get("labelvervar", "")).strip().casefold() == "lapangan usaha":
+            from sources.bps_normalizer import normalize_category_annual_data
+            source_title = str(indicator.get("title") or "")
+            if "di provinsi kalimantan selatan" not in source_title.casefold():
+                raise ValueError("Cakupan wilayah tabel lapangan usaha belum dikenali; tidak mengasumsikan provinsi.")
+            records = normalize_category_annual_data(
+                result["data"],
+                requested_metric=keyword,
+                target_regions=instruction.target_wilayahs,
+                province_name="Prov. Kalimantan Selatan",
+            )
+            print("    [BPS-API] Tabel kategori lapangan usaha: hanya nilai tahunan provinsi; bukan 14 wilayah.")
+        else:
+            records = normalize_dynamic_data(
+                result["data"],
+                target_regions=instruction.target_wilayahs,
+                target_unit=target_unit,
+            )
         
         if not records:
             print("    [BPS-API] Tidak ada data sesuai wilayah.")
@@ -164,7 +205,9 @@ def _try_bps_api(
             region = str(record.get("region") or "").strip()
             value = record.get("value")
 
-            if region and value is not None:
+            if region:
+                # Nilai Total/Jumlah yang belum dipublikasikan tetap dicatat
+                # sebagai None; tidak ada fallback ke triwulan lain.
                 values[region] = value
 
         if not values:
@@ -203,15 +246,21 @@ def _try_bps_api(
         )
 
     except Exception as error:
-        # API gagal tidak boleh menghentikan proses scraping.
-        # Router akan melanjutkan ke fallback BPS Table.
+        # API failure is returned as an explicit diagnostic. Statistics-table
+        # URLs do not fall back to HTML, browser, or the retired table adapter.
         print(
             f"    [BPS-API] Gagal: "
             f"{type(error).__name__}: {error}"
         )
-        print("    [BPS-API] Melanjutkan ke fallback BPS Table.")
-
-        return None
+        print("    [BPS-API] Tidak menggunakan HTML adapter untuk tabel statistik BPS.")
+        return ExtractionResult(
+            status=STATUS_NEED_PARSER,
+            value=None,
+            confidence=0.0,
+            source_type="bps_api",
+            message=f"Pengambilan melalui BPS Web API gagal: {type(error).__name__}: {error}",
+            evidence=["source=BPS_API", "fallback_html=disabled_for_statistics_table"],
+        )
 
 
 def _is_brin_url(url):
@@ -484,11 +533,21 @@ def scrape_source_auto(
             nama_indikator=nama_indikator,
         )
 
-        if (
-            bps_api_result is not None
-            and bps_api_result.status == STATUS_SUKSES
-            and bps_api_result.value
-        ):
+        # Seluruh URL halaman tabel statistik BPS menggunakan Web API.
+        # Jika API gagal, kembalikan diagnosisnya; jangan diam-diam beralih
+        # ke HTML adapter/browser sehingga jalur pengambilan tetap konsisten.
+        if "/statistics-table/" in (urlparse(str(url or "")).path.lower()):
+            if bps_api_result is not None:
+                return bps_api_result
+            return ExtractionResult(
+                status=STATUS_NEED_PARSER,
+                value=None,
+                confidence=0.0,
+                source_type="bps_api",
+                message="URL tabel statistik BPS tidak dapat diproses melalui Web API.",
+                evidence=["source=BPS_API", "fallback_html=disabled_for_statistics_table"],
+            )
+        if bps_api_result is not None and bps_api_result.status == STATUS_SUKSES and bps_api_result.value:
             return bps_api_result
 
     # Untuk halaman BPS: selalu bawa ?year=<tahun> supaya payload
@@ -528,42 +587,6 @@ def scrape_source_auto(
     try:
         payload = fetch_and_detect(fetch_url)
     except requests.RequestException:
-        # Pemulihan khusus URL tabel BPS:
-        # fetch generik dapat gagal (mis. HTTP 525), tetapi adapter BPS
-        # masih dapat mengambil data melalui endpoint/network capture.
-        # Jalur ini hanya berlaku untuk URL statistics-table BPS sehingga
-        # perilaku sumber non-BPS tetap tidak berubah.
-        bps_table_result = None
-        if _is_bps_url(url):
-            table_path = urlparse(str(url or "")).path.lower()
-            is_bps_table = "/statistics-table/" in table_path
-            if is_bps_table:
-                from sources.bps_table_adapter import try_bps_table
-
-                table_kwargs = {
-                    "url": fetch_url,
-                    "tahun": tahun,
-                    "description": description,
-                    "wilayah": wilayah,
-                    "nama_indikator": nama_indikator,
-                }
-                if cakupan_wilayah:
-                    table_kwargs["cakupan_wilayah"] = cakupan_wilayah
-
-                try:
-                    bps_table_result = try_bps_table(**table_kwargs)
-                except requests.RequestException:
-                    # Jika adapter juga mengalami kegagalan jaringan,
-                    # lanjutkan ke fallback legacy di bawah.
-                    bps_table_result = None
-
-                if bps_table_result is not None and bps_table_result.status in {
-                    "SUCCESS",
-                    "REVIEW",
-                    "DATA_TIDAK_ADA",
-                }:
-                    return _normalize_status(bps_table_result)
-
         legacy = try_legacy_source(
             url=url,
             tahun=tahun,
@@ -575,21 +598,10 @@ def scrape_source_auto(
             sumber_3=sumber_3,
         )
         if legacy is not None and legacy.status in {
-            "SUCCESS",
-            "UNAVAILABLE",
-            "LINK_TIDAK_LENGKAP",
-            "DATA_TIDAK_ADA",
-            "SUMBER_PERLU_LOGIN",
-            "SUMBER_TERBLOKIR",
+            "SUCCESS", "UNAVAILABLE", "LINK_TIDAK_LENGKAP", "DATA_TIDAK_ADA",
+            "SUMBER_PERLU_LOGIN", "SUMBER_TERBLOKIR",
         }:
             return legacy
-
-        # Jika adapter BPS memberi diagnosis yang lebih spesifik daripada
-        # fetch generik, kembalikan diagnosis tersebut alih-alih kehilangan
-        # konteks dengan melempar HTTP error awal.
-        if bps_table_result is not None:
-            return _normalize_status(bps_table_result)
-
         raise
 
     brin_result = None
@@ -614,78 +626,9 @@ def scrape_source_auto(
         }:
             return brin_result
 
-    # Untuk halaman BPS: parser universal tabel dulu, adapter khusus
-    # (embedded JSON / __NEXT_DATA__) hanya jadi cadangan NEED_PARSER.
+    # Parser BPS non-table (misalnya dokumen PDF) tetap dipertahankan.
     bps_pdf_result = None
-    bps_table_result = None
     if _is_bps_url(url):
-        # Universal: baca tabel BPS terstruktur (tahun + kolom +
-        # seluruh baris + konversi satuan) sebelum heuristik lama.
-        table_path = urlparse(str(url or "")).path.lower()
-        is_bps_table_listing = (
-            table_path.rstrip("/").endswith("/statistics-table")
-        )
-        if "/statistics-table/" in table_path or is_bps_table_listing:
-            from sources.bps_table_adapter import try_bps_table
-            table_kwargs = {
-                "url": fetch_url,
-                "tahun": tahun,
-                "description": description,
-                "wilayah": wilayah,
-                "nama_indikator": nama_indikator,
-            }
-            if cakupan_wilayah:
-                table_kwargs["cakupan_wilayah"] = cakupan_wilayah
-            template_result = try_bps_table(**table_kwargs)
-            if template_result is not None:
-                if template_result.status in {
-                    "SUCCESS",
-                    "REVIEW",
-                    "DATA_TIDAK_ADA",
-                }:
-                    return _normalize_status(template_result)
-                bps_table_result = template_result
-
-        # Cadangan 1: extract JSON embedded (heuristik lama).
-        bps_result = _try_bps_embedded_json(
-            payload, instruction, int(tahun)
-        )
-        if bps_result is not None:
-            return _normalize_status(bps_result)
-
-        # Cadangan 2: coba __NEXT_DATA__ (Next.js SPA).
-        bps_next = _try_bps_next_data(
-            payload, instruction, int(tahun)
-        )
-        if bps_next is not None:
-            return _normalize_status(bps_next)
-
-        if (
-            bps_table_result is not None
-            and bps_table_result.status == "NEED_PARSER"
-            and not is_bps_table_listing
-            and payload.kind in {"html", "spa"}
-        ):
-            browser_result = extract_browser(
-                url,
-                instruction,
-                int(tahun),
-                decimal=",",
-                thousands=".",
-                select_year=int(tahun),
-            )
-            if browser_result.status == "SUCCESS":
-                return _normalize_status(browser_result)
-            if browser_result.message:
-                bps_table_result.message = (
-                    f"{bps_table_result.message} | Browser fallback: "
-                    f"{browser_result.message}"
-                )
-            bps_table_result.evidence.extend(browser_result.evidence)
-
-        if bps_table_result is not None and not is_bps_table_listing:
-            return _normalize_status(bps_table_result)
-
         # Coba konektor PDF pada semua halaman BPS, bukan berdasarkan
         # pola path tertentu seperti /pressrelease/.
         if payload.kind in {"html", "spa"}:
@@ -773,32 +716,6 @@ def scrape_source_auto(
                     f"{auto_result.message}"
                 )
             generic.evidence.extend(auto_result.evidence)
-
-    if generic.status == "NEED_PARSER":
-        if (
-            bps_table_result is not None
-            and bps_table_result.status == "NEED_PARSER"
-        ):
-            if bps_table_result.message:
-                generic.message = (
-                    f"{generic.message} | BPS TABLE: "
-                    f"{bps_table_result.message}"
-                )
-            generic.evidence.extend(bps_table_result.evidence)
-            generic.source_type = bps_table_result.source_type
-
-        if (
-            bps_pdf_result is not None
-            and bps_pdf_result.status == "NEED_PARSER"
-        ):
-            if bps_pdf_result.message:
-                generic.message = (
-                    f"{generic.message} | BPS PDF: "
-                    f"{bps_pdf_result.message}"
-                )
-            generic.evidence.extend(bps_pdf_result.evidence)
-            if bps_table_result is None:
-                generic.source_type = "bps_pdf"
 
     if generic.status == "NEED_PARSER":
         legacy = brin_result or try_legacy_source(

@@ -134,43 +134,24 @@ def test_browser_capture_accepts_next_flight_content_type():
     )
 
 
-def test_router_tries_bps_adapter_when_initial_fetch_fails(monkeypatch):
+def test_router_returns_api_diagnostic_without_table_adapter_fallback(monkeypatch):
     from engine import router
 
     expected = ExtractionResult(
-        status="SUCCESS",
-        value={"Kab. Banjar": 4.2},
-        confidence=0.96,
-        source_type="bps_table_browser_network",
+        status="NEED_PARSER", value=None, confidence=0.0,
+        source_type="bps_api", message="BPS API unavailable.",
     )
-    calls = {}
-
-    def fail_fetch(_url):
-        raise requests.HTTPError("525 Server Error")
-
-    def fake_bps(**kwargs):
-        calls.update(kwargs)
-        return expected
-
-    monkeypatch.setattr(router, "fetch_and_detect", fail_fetch)
+    monkeypatch.setattr(router, "_try_bps_api", lambda **_kwargs: expected)
     monkeypatch.setattr(
-        bps_table_adapter,
-        "try_bps_table",
-        fake_bps,
+        bps_table_adapter, "try_bps_table",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("retired adapter called")),
     )
-
     result = router.scrape_source_auto(
-        url=(
-            "https://kalsel.bps.go.id/id/statistics-table/2/Mjk5IzI/"
-            "pertumbuhan-ekonomi.html"
-        ),
+        url="https://kalsel.bps.go.id/id/statistics-table/2/Mjk5IzI/pertumbuhan-ekonomi.html",
         tahun=2025,
         description="Cakupan IDSD Kalsel",
         wilayah="Kab. Banjar",
         kode="2.d",
         nama_indikator="Pertumbuhan Ekonomi (%)",
     )
-
-    assert result.status == "SUCCESS"
-    assert calls["tahun"] == 2025
-    assert calls["nama_indikator"] == "Pertumbuhan Ekonomi (%)"
+    assert result is expected

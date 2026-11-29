@@ -1,4 +1,4 @@
-
+﻿
 # =====================================================
 # SCRAPING INDICATOR AUTO
 # BPS VARIABLE CATALOG SYNCHRONIZATION
@@ -90,8 +90,32 @@ for ($page = 1; $page -le $totalPages; $page++) {
 
     $pageIndicators = @($response.data[1])
 
+    # Simpan hanya field metadata yang dikirimkan katalog Variable API BPS.
+    # Field internal seperti aliases tidak boleh masuk ke katalog hasil sinkronisasi.
+    $metadataFields = @(
+        'var_id', 'title', 'sub_id', 'sub_name',
+        'subcsa_id', 'subcsa_name', 'def', 'notes',
+        'vertical', 'unit', 'graph_id', 'graph_name'
+    )
+
     foreach ($indicator in $pageIndicators) {
-        $allIndicators.Add($indicator)
+        $cleanIndicator = [ordered]@{}
+
+        foreach ($field in $metadataFields) {
+            if ($indicator.PSObject.Properties.Name -contains $field) {
+                $cleanIndicator[$field] = $indicator.$field
+            }
+        }
+
+        if (-not $cleanIndicator.Contains('var_id')) {
+            throw "Indikator pada halaman $page tidak memiliki var_id."
+        }
+
+        if ([string]::IsNullOrWhiteSpace([string]$cleanIndicator['title'])) {
+            throw "Indikator var_id $($cleanIndicator['var_id']) tidak memiliki title."
+        }
+
+        $allIndicators.Add([PSCustomObject]$cleanIndicator)
     }
 }
 

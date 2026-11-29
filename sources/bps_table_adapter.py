@@ -1,3 +1,11 @@
+"""DEPRECATED: legacy BPS HTML/table adapter.
+
+This module is retained temporarily for historical reference and rollback only.
+The production router no longer imports or calls it; BPS statistics-table data
+must be retrieved through ``sources.bps_api`` and normalized through
+``sources.bps_normalizer``.
+"""
+
 import json
 import re
 from io import StringIO

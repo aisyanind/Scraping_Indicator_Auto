@@ -717,78 +717,6 @@ def test_catalog_adapter_passes_indicator_to_detail_extractor(monkeypatch):
     assert result.value == {"Kab. Banjar": 4.2}
 
 
-def test_router_routes_statistics_table_catalog_with_indicator_name(monkeypatch):
-    from engine import router
-    from engine.detector import SourcePayload
-
-    calls = {}
-    table_result = ExtractionResult(
-        status="SUCCESS",
-        value={"__main__": 4.2},
-        confidence=0.95,
-        source_type="bps_table",
-    )
-
-    def fake_legacy_source(**kwargs):
-        calls["legacy_kwargs"] = kwargs
-        return None
-
-    def fake_fetch(url):
-        calls["fetch_url"] = url
-        return SourcePayload(
-            url="https://kalsel.bps.go.id/id/statistics-table?subject=531",
-            final_url="https://kalsel.bps.go.id/id/statistics-table?subject=531",
-            kind="html",
-            content=b"<html>Daftar tabel</html>",
-            content_type="text/html",
-        )
-
-    def no_embedded_json(payload, instruction, tahun):
-        calls["embedded_json_checked"] = True
-        calls.setdefault(
-            "json_context",
-            (payload, instruction, tahun),
-        )
-        return None
-
-    monkeypatch.setattr(router, "try_legacy_source", fake_legacy_source)
-    monkeypatch.setattr(
-        router,
-        "fetch_and_detect",
-        fake_fetch,
-    )
-    monkeypatch.setattr(router, "_try_bps_embedded_json", no_embedded_json)
-    monkeypatch.setattr(router, "_try_bps_next_data", no_embedded_json)
-
-    def fake_try_bps_table(
-        url,
-        tahun,
-        description=None,
-        wilayah=None,
-        nama_indikator=None,
-    ):
-        calls.update(
-            url=url,
-            tahun=tahun,
-            description=description,
-            wilayah=wilayah,
-            nama_indikator=nama_indikator,
-        )
-        return table_result
-
-    monkeypatch.setattr(bps_table_adapter, "try_bps_table", fake_try_bps_table)
-
-    result = router.scrape_source_auto(
-        url="https://kalsel.bps.go.id/id/statistics-table?subject=531",
-        tahun=2024,
-        description="Ambil data indikator",
-        wilayah="Provinsi Kalimantan Selatan",
-        nama_indikator="Pertumbuhan Ekonomi",
-    )
-
-    assert result is table_result
-    assert calls["nama_indikator"] == "Pertumbuhan Ekonomi"
-
 
 def test_bps_action_id_is_discovered_from_next_chunk_manifest(monkeypatch):
     webpack_url = (
@@ -828,92 +756,26 @@ def test_bps_action_id_is_discovered_from_next_chunk_manifest(monkeypatch):
     ) == action_id
 
 
-def test_router_uses_rendered_bps_table_after_action_parser_failure(
-    monkeypatch,
-):
+def test_router_does_not_fallback_to_retired_bps_table_adapter(monkeypatch):
     from engine import router
-    from engine.detector import SourcePayload
 
-    url = (
-        "https://kalsel.bps.go.id/id/statistics-table/2/table/"
-        "indeks-demokrasi.html"
+    api_failure = ExtractionResult(
+        status="NEED_PARSER", source_type="bps_api", message="API metadata ambiguous."
     )
-    table_error = ExtractionResult(
-        status="NEED_PARSER",
-        source_type="bps_table_action",
-        message="Referensi aksi getDataTable tidak ditemukan.",
-    )
-    browser_result = ExtractionResult(
-        status="SUCCESS",
-        value=81.23,
-        confidence=0.9,
-        source_type="browser",
-    )
-    browser_calls = {}
-    monkeypatch.setattr(
-        router,
-        "fetch_and_detect",
-        lambda _url: SourcePayload(
-            url=url,
-            kind="spa",
-            content=b"<html></html>",
-            content_type="text/html",
-            final_url=url,
-        ),
-    )
-    monkeypatch.setattr(
-        bps_table_adapter,
-        "try_bps_table",
-        lambda **_kwargs: table_error,
-    )
-    monkeypatch.setattr(
-        router,
-        "_try_bps_embedded_json",
-        lambda *_args: None,
-    )
-    monkeypatch.setattr(
-        router,
-        "_try_bps_next_data",
-        lambda *_args: None,
-    )
+    monkeypatch.setattr(router, "_try_bps_api", lambda **_kwargs: api_failure)
 
-    def fake_extract_browser(
-        browser_url,
-        instruction,
-        year,
-        **number_format,
-    ):
-        browser_calls.update(
-            url=browser_url,
-            year=year,
-            number_format=number_format,
-        )
-        return browser_result
+    def forbidden_adapter_import(*_args, **_kwargs):
+        raise AssertionError("BPS Table Adapter must not be called by router")
 
-    monkeypatch.setattr(
-        router,
-        "extract_browser",
-        fake_extract_browser,
-    )
-
+    monkeypatch.setattr(router, "fetch_and_detect", forbidden_adapter_import)
     result = router.scrape_source_auto(
-        url=url,
+        url="https://kalsel.bps.go.id/id/statistics-table/2/table/indeks-demokrasi.html",
         tahun=2025,
         description="Indeks Demokrasi Indonesia (IDI)",
         wilayah="Prov. Kalimantan Selatan",
         nama_indikator="Indeks Demokrasi Indonesia (IDI)",
     )
-
-    assert result is browser_result
-    assert browser_calls == {
-        "url": url,
-        "year": 2025,
-        "number_format": {
-            "decimal": ",",
-            "thousands": ".",
-            "select_year": 2025,
-        },
-    }
+    assert result is api_failure
 
 
 def test_rsc_combined_keys_are_decoded_with_year_and_dimension_ids():

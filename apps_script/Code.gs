@@ -839,7 +839,6 @@ function saveResults_(results) {
     // Satu write batch menggantikan write/flush berulang per baris.
     sheet.getRange(2, 1, rows.length, 1).setNumberFormat('@');
     sheet.getRange(2, 1, rows.length, RESULT_HEADERS.length).setValues(rows);
-    sheet.getRange(2, 5, rows.length, 4).setNumberFormat('0.000');
 
     const writtenCodes = sheet
       .getRange(2, 1, rows.length, 1)
@@ -1073,11 +1072,6 @@ function repairResultSheetFormat() {
 
   master.getRange('A:A').setNumberFormat('@');
   result.getRange('A:A').setNumberFormat('@');
-  if (result.getLastRow() > 1) {
-    result
-      .getRange(2, 5, result.getLastRow() - 1, 4)
-      .setNumberFormat('0.000');
-  }
   jobs.getRange('C:C').setNumberFormat('@');
 
   sortResults_();

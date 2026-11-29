@@ -774,12 +774,7 @@
       "vertical": 2,
       "unit": "Jiwa",
       "graph_id": 3,
-      "graph_name": "line",
-      "aliases": [
-        "Jumlah Penduduk Miskin",
-        "Jumlah Penduduk Miskin Kabupaten Kota",
-        "Jumlah Penduduk Miskin Menurut Kabupaten Kota"
-      ]
+      "graph_name": "line"
     },
     {
       "var_id": 103,
@@ -793,13 +788,7 @@
       "vertical": 2,
       "unit": "Persen",
       "graph_id": 3,
-      "graph_name": "line",
-      "aliases": [
-        "Tingkat Kemiskinan (%)",
-        "Tingkat Kemiskinan",
-        "Persentase Penduduk Miskin",
-        "Persentase Penduduk Miskin (P0)"
-      ]
+      "graph_name": "line"
     },
     {
       "var_id": 137,
@@ -813,11 +802,7 @@
       "vertical": 2,
       "unit": null,
       "graph_id": 3,
-      "graph_name": "line",
-      "aliases": [
-        "Indeks Kedalaman Kemiskinan",
-        "Indeks Kemiskinan P1"
-      ]
+      "graph_name": "line"
     },
     {
       "var_id": 138,
@@ -831,11 +816,7 @@
       "vertical": 2,
       "unit": null,
       "graph_id": 3,
-      "graph_name": "line",
-      "aliases": [
-        "Indeks Keparahan Kemiskinan",
-        "Indeks Kemiskinan P2"
-      ]
+      "graph_name": "line"
     },
     {
       "var_id": 139,
@@ -849,11 +830,7 @@
       "vertical": 2,
       "unit": "Rupiah/Kapita/Bulan",
       "graph_id": 3,
-      "graph_name": "line",
-      "aliases": [
-        "Garis Kemiskinan Kabupaten Kota",
-        "Garis Kemiskinan Menurut Kabupaten Kota"
-      ]
+      "graph_name": "line"
     },
     {
       "var_id": 152,
@@ -2015,15 +1992,7 @@
       "vertical": 2,
       "unit": "Ribu Rupiah/Orang/Tahun",
       "graph_id": 1,
-      "graph_name": "bar",
-      "aliases": [
-        "PDRB per kapita (Rp Juta)",
-        "PDRB per kapita",
-        "PDRB per kapita ADHB",
-        "Produk Domestik Regional Bruto per Kapita",
-        "Produk Domestik Regional Bruto Per Kapita ADHB",
-        "PDRB per Kapita Menurut Kabupaten Kota"
-      ]
+      "graph_name": "bar"
     },
     {
       "var_id": 393,

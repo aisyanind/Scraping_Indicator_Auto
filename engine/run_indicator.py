@@ -142,6 +142,15 @@ def _build_source_context(job, description):
     )
 
 
+def _is_sipsn_tst_indicator(source_context):
+    """True only for SIPSN Timbulan Sampah Terolah di fasilitas pengolahan."""
+    normalized = re.sub(r"\\s+", " ", str(source_context or "").casefold())
+    return (
+        "timbulan sampah terolah" in normalized
+        and "fasilitas pengolahan sampah" in normalized
+    )
+
+
 def _validate_extracted_scope(extracted, source_context, wilayah, cakupan_wilayah):
     """Prevent a one-region value from being reported as complete multi-region data."""
     if extracted is None or extracted.status not in {"SUCCESS", "REVIEW"}:
@@ -154,6 +163,44 @@ def _validate_extracted_scope(extracted, source_context, wilayah, cakupan_wilaya
     )
     expected = instruction.target_wilayahs or [wilayah]
     if len(expected) <= 1:
+        return extracted
+
+    # SIPSN TST memang mempublikasikan data pada level kabupaten/kota dan
+    # tidak selalu memiliki nilai untuk seluruh wilayah. Kekosongan wilayah
+    # bukan kegagalan ekstraksi: simpan wilayah yang tidak ditemukan sebagai
+    # None agar barisnya tetap terbentuk tanpa mengarang nilai nol.
+    if (
+        _is_sipsn_tst_indicator(source_context)
+        and extracted.status == "SUCCESS"
+        and isinstance(extracted.value, dict)
+    ):
+        source_values = extracted.value
+        complete_values = {target: None for target in expected}
+        matched = []
+        for target in expected:
+            for key, value in source_values.items():
+                if regions_match(key, target):
+                    complete_values[target] = value
+                    matched.append(target)
+                    break
+
+        missing = [target for target in expected if target not in matched]
+        extracted.value = complete_values
+        evidence = list(extracted.evidence or [])
+        evidence.extend([
+            f"coverage_scope={instruction.coverage_scope or 'AUTO'}",
+            f"coverage_expected={len(expected)}",
+            f"coverage_matched={len(matched)}",
+            "coverage_partial_allowed=true",
+            f"coverage_missing_count={len(missing)}",
+        ])
+        if missing:
+            evidence.append("coverage_missing=" + ", ".join(missing))
+        extracted.evidence = list(dict.fromkeys(evidence))
+        print(
+            f"[SCOPE] SIPSN TST: {len(matched)}/{len(expected)} wilayah "
+            f"tersedia; {len(missing)} wilayah dicatat kosong (None)."
+        )
         return extracted
 
     if isinstance(extracted.value, dict):
@@ -337,6 +384,14 @@ def _build_failure_summary(diagnostics, used_sources, regions):
         # Untuk sumber terblokir, sertakan potongan error asli
         # (mis. "403 Client Error: Forbidden") agar penyebab jelas.
         if status == "SUMBER_TERBLOKIR":
+            detail = str(item.get("message") or "").strip()
+            if detail:
+                label = f"{label} ({detail[:120]})"
+
+        if status == "LINK_TIDAK_LENGKAP" and any(
+            str(evidence).startswith("discovery_link_timeouts=")
+            for evidence in item.get("evidence") or []
+        ):
             detail = str(item.get("message") or "").strip()
             if detail:
                 label = f"{label} ({detail[:120]})"
@@ -578,9 +633,17 @@ def process_indicator_job(
                         for evidence in extracted.evidence
                     )
                 )
+                discovery_link_timeout = (
+                    extracted.status == "LINK_TIDAK_LENGKAP"
+                    and any(
+                        evidence.startswith("discovery_link_timeouts=")
+                        for evidence in extracted.evidence
+                    )
+                )
                 if (
                     completed_pdf_parse
                     or not _is_retryable_status(extracted.status)
+                    or discovery_link_timeout
                 ):
                     break
 
@@ -861,6 +924,31 @@ def process_indicator_job(
                 s3,
                 region,
             )
+
+            # Untuk SIPSN TST, wilayah tanpa publikasi tetap ditulis sebagai
+            # baris DATA_TIDAK_ADA dengan nilai None. Jangan memaksa formula
+            # menghitung nilai yang memang tidak diterbitkan dan jangan
+            # menggantinya dengan nol.
+            if _is_sipsn_tst_indicator(
+                _build_source_context(job, all_descriptions)
+            ) and any(
+                year_values[tahun][slot - 1] is None
+                or _value_for_region(year_values[tahun][slot - 1], region) is None
+                for slot in used_sources
+            ):
+                results.append({
+                    "kode": job.kode,
+                    "nama_indikator": job.nama_indikator,
+                    "wilayah": region,
+                    "tahun": tahun,
+                    "nilai_s1": _round3(r1),
+                    "nilai_s2": _round3(r2),
+                    "nilai_s3": _round3(r3),
+                    "hasil": "-",
+                    "status": "DATA_TIDAK_ADA",
+                    "error": "Sumber SIPSN tidak menyediakan data untuk wilayah ini.",
+                })
+                continue
 
             try:
                 hasil = calculate_formula(

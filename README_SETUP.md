@@ -34,6 +34,11 @@ adapter tidak bergantung pada Kode indikator. Karena itu indikator baru tidak
 memerlukan parser baru selama sumbernya menyediakan data yang bisa ditemukan
 dan dipetakan terhadap nama metrik, tahun, serta wilayah.
 
+Untuk tabel HTML yang memakai paginator standar, browser mengumpulkan baris
+halaman berikutnya (maksimal 40 halaman) sebelum OCR dipertimbangkan. Kolom
+diurutkan dengan mempertimbangkan kecocokan metrik dan satuan; tabel parsial
+atau nilai yang ambigu tetap memerlukan review.
+
 Ekstraksi isi PDF dilakukan oleh satu extractor bersama (`extractors/pdf.py`),
 termasuk fallback OCR untuk PDF scan. Konektor BPS menemukan dan mengunduh PDF
 dari berbagai halaman BPS, lalu meneruskan byte PDF ke extractor tersebut.

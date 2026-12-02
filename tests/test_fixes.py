@@ -33,7 +33,7 @@ from extractors.flip_pdf import (
     extract_flip_pdf,
 )
 import extractors.flip_pdf as flip_pdf
-from sources.tst_source import _map_kalsel
+from sources.registry import AdapterContext, matching_adapter_spec
 
 
 def test_rumus_empty_defaults_to_s1():
@@ -160,25 +160,15 @@ def test_ojk_unknown_dataset_stays_legacy_failed():
     assert result.status == "LEGACY_FAILED"
 
 
-def test_tst_map_kalsel_filter_year():
-    """_map_kalsel() harus memfilter baris berdasarkan tahun."""
-    rows = [
-        {"nama_provinsi": "Kalimantan Selatan", "nama_kabkota": "Kab. Banjar",
-         "tahun": "2023", "persen_penanganan": "50.0"},
-        {"nama_provinsi": "Kalimantan Selatan", "nama_kabkota": "Kab. Banjar",
-         "tahun": "2024", "persen_penanganan": "60.0"},
-        {"nama_provinsi": "Kalimantan Selatan", "nama_kabkota": "Kota Banjarmasin",
-         "tahun": "2024", "persen_penanganan": "70.0"},
-    ]
+def test_sipsn_url_has_no_indicator_specific_adapter():
+    context = AdapterContext(
+        url="https://sampahnasional.kemenlh.go.id/portal-indikatif/data/capaian",
+        description=(
+            "Timbulan Sampah Terolah di Fasilitas Pengolahan Sampah (%)"
+        ),
+    )
 
-    result_2023 = _map_kalsel(rows, 2023)
-    assert result_2023 == {"Kab. Banjar": 50.0}
-
-    result_2024 = _map_kalsel(rows, 2024)
-    assert result_2024 == {"Kab. Banjar": 60.0, "Kota Banjarmasin": 70.0}
-
-    result_2025 = _map_kalsel(rows, 2025)
-    assert result_2025 == {}
+    assert matching_adapter_spec(context) is None
 
 
 def test_generic_extractors_filter_requested_year():
@@ -303,6 +293,50 @@ def test_legacy_adapter_selection_does_not_require_indicator_code(
     )
 
     assert result is None
+
+
+def test_router_returns_discovery_timeout_without_running_more_fallbacks(
+    monkeypatch,
+):
+    from models import ExtractionResult
+
+    payload = SourcePayload(
+        url="https://example.test/data",
+        final_url="https://example.test/data",
+        kind="html",
+        content=b"<html></html>",
+        content_type="text/html",
+    )
+    monkeypatch.setattr(router, "fetch_and_detect", lambda _url: payload)
+    monkeypatch.setitem(
+        router.EXTRACTORS,
+        "html",
+        lambda *_args: _FakeResult("NEED_PARSER"),
+    )
+    result = ExtractionResult(
+        status="LINK_TIDAK_LENGKAP",
+        source_type="discovery",
+        message="Tautan kandidat tidak merespons sebelum batas waktu.",
+        evidence=["discovery_link_timeouts=1"],
+    )
+    monkeypatch.setattr(router, "extract_discovery", lambda *_args: result)
+    monkeypatch.setattr(
+        router,
+        "try_legacy_source",
+        lambda **_kwargs: (_ for _ in ()).throw(
+            AssertionError("legacy fallback must not run after link timeouts")
+        ),
+    )
+
+    extracted = router.scrape_source_auto(
+        url=payload.url,
+        tahun=2025,
+        description="Timbulan Sampah Terolah di Fasilitas Pengolahan Sampah (%)",
+        wilayah="Prov. Kalimantan Selatan",
+    )
+
+    assert extracted.status == "LINK_TIDAK_LENGKAP"
+    assert "discovery_link_timeouts=1" in extracted.evidence
 
 
 def test_discovery_finds_digital_book_embeds():
@@ -794,6 +828,32 @@ def test_process_indicator_job_stops_after_max_attempts(monkeypatch):
     assert "RuntimeError" not in summary
 
 
+def test_discovery_link_timeout_does_not_repeat_scrape_attempts(monkeypatch):
+    from engine import run_indicator
+
+    calls = []
+
+    def timed_out_discovery(**_kwargs):
+        calls.append(1)
+        result = _FakeResult("LINK_TIDAK_LENGKAP")
+        result.source_type = "discovery"
+        result.message = "Tautan kandidat tidak merespons sebelum batas waktu."
+        result.evidence = ["discovery_link_timeouts=1"]
+        return result
+
+    monkeypatch.setattr(run_indicator, "scrape_source_auto", timed_out_discovery)
+    monkeypatch.setattr(run_indicator, "MAX_SCRAPE_ATTEMPTS", 5)
+
+    import time as _time
+    monkeypatch.setattr(_time, "sleep", lambda *_: None)
+
+    output = process_indicator_job(_make_job())
+
+    assert len(calls) == 1
+    assert output["status"] == "LINK_TIDAK_LENGKAP"
+    assert "tidak merespons" in output["failure_summary"]
+
+
 def test_process_indicator_job_no_retry_on_final_status(monkeypatch):
     """DATA_TIDAK_ADA tidak di-retry."""
     from engine import run_indicator
@@ -982,7 +1042,7 @@ if __name__ == "__main__":
     test_ok_empty_list_returns_data_tidak_ada()
     test_ok_none_returns_data_tidak_ada()
     test_ok_valid_value_returns_success()
-    test_tst_map_kalsel_filter_year()
+    test_sipsn_url_has_no_indicator_specific_adapter()
     test_generic_extractors_filter_requested_year()
     test_discovery_finds_common_api_paths()
     test_network_json_uses_existing_extractor()

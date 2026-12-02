@@ -1,22 +1,23 @@
-from io import StringIO
 import base64
 import json
+import math
 import re
 import time
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-import pandas as pd
 from selenium import webdriver
 from selenium.common.exceptions import TimeoutException, WebDriverException
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support.ui import WebDriverWait
 
-from engine.tabular import extract_from_dataframes
+from engine.tabular import extract_from_dataframes, read_html_dataframes
 from models import ExtractionResult
 
 
 BROWSER_RETRIES = 2
+MAX_TABLE_PAGES = 40
+TABLE_READY_TIMEOUT = 8
 
 
 def _chrome_options():
@@ -460,6 +461,28 @@ def _select_year_in_browser(driver, url, tahun, wait_seconds=3):
     )
 
 
+def _has_year_control(driver, year):
+    year = str(year)
+    for select_element in driver.find_elements(By.TAG_NAME, "select"):
+        for option in select_element.find_elements(By.TAG_NAME, "option"):
+            if (
+                (option.text or "").strip() == year
+                or (option.get_attribute("value") or "").strip() == year
+            ):
+                return True
+
+    if _find_react_select_year_control(driver) is not None:
+        return True
+
+    return any(
+        button.is_displayed()
+        for button in driver.find_elements(
+            By.XPATH,
+            f"//*[self::button or @role='button'][normalize-space(.)='{year}']",
+        )
+    )
+
+
 def _run_with_chrome(operation, label):
     errors = []
 
@@ -612,10 +635,332 @@ def _capture_network_responses(driver, entries):
     return responses
 
 
+def _table_page_state(driver):
+    return driver.execute_script(
+        """
+        const tables = Array.from(document.querySelectorAll('table'))
+          .filter(item => item.tBodies && item.tBodies.length);
+        const table = tables.reduce((best, item) =>
+          !best || item.tBodies[0].rows.length > best.tBodies[0].rows.length
+            ? item : best, null);
+        if (!table) return null;
+
+        const rows = Array.from(table.tBodies[0].rows)
+          .map(row => row.outerHTML);
+        const report = Array.from(
+          document.querySelectorAll('nav, [role="navigation"]')
+        )
+          .map(element => element.innerText || '')
+          .find(text => /(?:showing|menampilkan)\\s+\\d+/i.test(text)) || '';
+
+        return {
+          rows,
+          report,
+          table_index: Array.from(document.querySelectorAll('table'))
+            .indexOf(table)
+        };
+        """
+    )
+
+
+def _wait_for_table_ready(driver):
+    def is_ready(active_driver):
+        state = _table_page_state(active_driver)
+        return bool(
+            state
+            and (
+                len(state.get("rows") or ()) > 1
+                or state.get("report")
+            )
+        )
+
+    try:
+        WebDriverWait(driver, TABLE_READY_TIMEOUT).until(is_ready)
+    except TimeoutException:
+        print(
+            "    [BROWSER] Tabel belum siap setelah "
+            f"{TABLE_READY_TIMEOUT} detik; lanjutkan dengan isi yang tersedia."
+        )
+
+
+def _normalize_filter_text(value):
+    return re.sub(r"[^a-z0-9]+", "", str(value or "").lower())
+
+
+def _select_labeled_filter(driver, field_label, target_value):
+    label_key = _normalize_filter_text(field_label)
+    target_key = _normalize_filter_text(target_value)
+    control = None
+
+    for candidate in driver.find_elements(
+        By.CSS_SELECTOR,
+        "[role='combobox']",
+    ):
+        if candidate.tag_name.lower() not in {"span", "button"}:
+            continue
+
+        contexts = driver.execute_script(
+            """
+            let node = arguments[0];
+            const contexts = [];
+            for (let i = 0; node && i < 4; i++, node = node.parentElement) {
+              contexts.push((node.innerText || '').trim());
+            }
+            return contexts;
+            """,
+            candidate,
+        )
+        if any(
+            _normalize_filter_text(
+                next(
+                    (
+                        line.strip()
+                        for line in str(context or "").splitlines()
+                        if line.strip()
+                    ),
+                    "",
+                )
+            ) == label_key
+            for context in contexts or []
+        ):
+            control = candidate
+            break
+
+    if control is None:
+        return None
+
+    current_value = control.get_attribute("aria-label") or control.text
+    if _normalize_filter_text(current_value) == target_key:
+        return "already_selected"
+
+    before_state = _table_page_state(driver) or {}
+    before_rows = tuple(before_state.get("rows") or ())
+    _click_safely(driver, control)
+
+    def find_target_option(active_driver):
+        return next(
+            (
+                option
+                for option in active_driver.find_elements(
+                    By.CSS_SELECTOR,
+                    "[role='option']",
+                )
+                if option.is_displayed()
+                and _normalize_filter_text(option.text) == target_key
+            ),
+            False,
+        )
+
+    try:
+        option = WebDriverWait(driver, 8).until(find_target_option)
+    except TimeoutException:
+        visible_options = [
+            option
+            for option in driver.find_elements(
+                By.CSS_SELECTOR,
+                "[role='option']",
+            )
+            if option.is_displayed()
+        ]
+        if visible_options:
+            print(
+                f"    [BROWSER] Opsi {target_value!r} tidak ditemukan "
+                f"pada dropdown {field_label}."
+            )
+            return "option_not_found"
+
+        print(
+            f"    [BROWSER] Dropdown {field_label} tidak menampilkan opsi."
+        )
+        return "options_unavailable"
+
+    _click_safely(driver, option)
+    WebDriverWait(driver, 8).until(
+        lambda _active_driver: _normalize_filter_text(
+            control.get_attribute("aria-label") or control.text
+        ) == target_key
+    )
+    try:
+        WebDriverWait(driver, 8).until(
+            lambda active_driver: tuple(
+                (_table_page_state(active_driver) or {}).get("rows") or ()
+            ) != before_rows
+        )
+    except TimeoutException:
+        print(
+            f"    [BROWSER] Dropdown {field_label} berubah, "
+            "tetapi isi tabel tidak berubah."
+        )
+        return "table_unchanged"
+
+    return "selected"
+
+
+def _next_table_page_button(driver):
+    next_labels = {
+        "next",
+        "next page",
+        "selanjutnya",
+        "berikutnya",
+        "halaman berikutnya",
+    }
+
+    for element in driver.find_elements(
+        By.CSS_SELECTOR,
+        "button, a, [role='button']",
+    ):
+        if not element.is_displayed():
+            continue
+
+        labels = {
+            str(value or "").strip().lower()
+            for value in (
+                element.get_attribute("aria-label"),
+                element.get_attribute("title"),
+                element.text,
+            )
+        }
+        classes = str(element.get_attribute("class") or "").lower()
+
+        if labels.intersection(next_labels) or "p-paginator-next" in classes:
+            disabled = (
+                element.get_attribute("disabled") is not None
+                or str(element.get_attribute("aria-disabled") or "").lower()
+                == "true"
+                or str(element.get_attribute("data-p-disabled") or "").lower()
+                == "true"
+                or "p-disabled" in classes
+            )
+            return None if disabled else element
+
+    return None
+
+
+def _paginate_table_rows(driver):
+    """Collect rows from a standard paginated HTML table before extraction."""
+    state = _table_page_state(driver)
+    if not state or not state.get("rows"):
+        return False, 0, False
+
+    rows = list(state["rows"])
+    report = str(state.get("report") or "")
+    match = re.search(
+        r"(?:showing|menampilkan)\s+(\d+)\s+(?:to|hingga)\s+"
+        r"(\d+)\s+(?:of|dari)\s+(\d+)",
+        report,
+        re.IGNORECASE,
+    )
+    expected_pages = None
+    expected_rows = None
+    if match:
+        start, end, expected_rows = map(int, match.groups())
+        page_size = max(end - start + 1, 1)
+        expected_pages = math.ceil(expected_rows / page_size)
+
+    if expected_pages is None and len(rows) <= 1:
+        print(
+            "    [BROWSER] Pagination dilewati: tabel hanya memiliki "
+            "satu baris dan tidak menampilkan jumlah halaman."
+        )
+        return True, 1, False
+
+    page_limit = min(expected_pages or MAX_TABLE_PAGES, MAX_TABLE_PAGES)
+    pages_collected = 1
+    seen_pages = {tuple(rows)}
+    reached_end = False
+    table_index = state.get("table_index", 0)
+
+    while pages_collected < page_limit:
+        next_button = _next_table_page_button(driver)
+        if next_button is None:
+            reached_end = True
+            break
+
+        current_state = _table_page_state(driver)
+        current_rows = tuple(current_state.get("rows") or ())
+        next_state = None
+        for attempt in range(2):
+            if attempt:
+                next_state = _table_page_state(driver)
+                if tuple((next_state or {}).get("rows") or ()) != current_rows:
+                    break
+
+                next_button = _next_table_page_button(driver)
+                if next_button is None:
+                    break
+
+            try:
+                next_button.click()
+            except WebDriverException:
+                driver.execute_script("arguments[0].click();", next_button)
+
+            try:
+                WebDriverWait(driver, 10).until(
+                    lambda active_driver: tuple(
+                        (_table_page_state(active_driver) or {}).get("rows") or ()
+                    ) != current_rows
+                )
+            except TimeoutException:
+                if attempt == 0:
+                    continue
+                print(
+                    "    [BROWSER] Pagination tabel berhenti: "
+                    "halaman berikutnya tidak memuat baris baru."
+                )
+
+            next_state = _table_page_state(driver)
+            break
+
+        next_rows = tuple((next_state or {}).get("rows") or ())
+        if next_rows == current_rows:
+            break
+        if not next_rows or next_rows in seen_pages:
+            break
+
+        seen_pages.add(next_rows)
+        rows.extend(next_rows)
+        pages_collected += 1
+
+    if pages_collected > 1:
+        driver.execute_script(
+            """
+            const table = document.querySelectorAll('table')[arguments[1]];
+            if (table) table.tBodies[0].innerHTML = arguments[0];
+            """,
+            "".join(rows),
+            table_index,
+        )
+
+    if expected_pages and pages_collected < expected_pages:
+        print(
+            f"    [BROWSER] Pagination tabel belum lengkap: "
+            f"{pages_collected}/{expected_pages} halaman."
+        )
+    elif expected_pages and expected_pages > MAX_TABLE_PAGES:
+        print(
+            f"    [BROWSER] Pagination tabel dibatasi ke "
+            f"{MAX_TABLE_PAGES} halaman."
+        )
+
+    print(
+        f"    [BROWSER] Baris tabel dikumpulkan: "
+        f"{len(rows)} dari {expected_rows or '?'} "
+        f"({pages_collected} halaman)."
+    )
+    pagination_complete = (
+        pages_collected >= expected_pages
+        if expected_pages is not None
+        else reached_end
+    )
+    return True, pages_collected, pagination_complete
+
+
 def render_page_capture_network(
     url,
     wait_seconds=5,
     select_year=None,
+    paginate_tables=False,
+    select_province=None,
 ):
     """
     Render halaman dan tangkap respons fetch/XHR, termasuk Next.js Flight
@@ -632,6 +977,8 @@ def render_page_capture_network(
         )
         _safe_get(driver, initial_url)
         time.sleep(min(wait_seconds, 2))
+        if paginate_tables:
+            _wait_for_table_ready(driver)
 
         try:
             initial_entries = driver.get_log("performance")
@@ -639,14 +986,46 @@ def render_page_capture_network(
             initial_entries = []
 
         selection_method = "not_requested"
-        if select_year is not None:
-            selection_method = _select_year_in_browser(
-                driver,
-                url,
-                select_year,
-                wait_seconds=min(wait_seconds, 4),
+        province_selection_method = "not_requested"
+        if select_province:
+            province_selection_method = (
+                _select_labeled_filter(
+                    driver,
+                    "Provinsi",
+                    select_province,
+                )
+                or "not_found"
             )
 
+        if select_year is not None:
+            primevue_method = _select_labeled_filter(
+                driver,
+                "Tahun",
+                select_year,
+            )
+            if primevue_method is not None:
+                selection_method = primevue_method
+            elif (
+                _has_year_control(driver, select_year)
+                or url != initial_url
+            ):
+                selection_method = _select_year_in_browser(
+                    driver,
+                    url,
+                    select_year,
+                    wait_seconds=min(wait_seconds, 4),
+                )
+            else:
+                selection_method = "not_found"
+
+        if paginate_tables:
+            _wait_for_table_ready(driver)
+
+        has_table, table_pages, pagination_complete = (
+            _paginate_table_rows(driver)
+            if paginate_tables
+            else (False, 0, False)
+        )
         time.sleep(wait_seconds)
 
         try:
@@ -659,29 +1038,39 @@ def render_page_capture_network(
             list(initial_entries) + list(later_entries),
         )
 
-        try:
-            screenshot_data = driver.execute_cdp_cmd(
-                "Page.captureScreenshot",
-                {
-                    "format": "png",
-                    "captureBeyondViewport": True,
-                },
-            )
-            screenshot = base64.b64decode(screenshot_data["data"])
-        except Exception:
+        screenshot = b""
+        if not has_table:
             try:
-                screenshot = driver.get_screenshot_as_png()
+                screenshot_data = driver.execute_cdp_cmd(
+                    "Page.captureScreenshot",
+                    {
+                        "format": "png",
+                        "captureBeyondViewport": True,
+                    },
+                )
+                screenshot = base64.b64decode(screenshot_data["data"])
             except Exception:
-                screenshot = b""
+                try:
+                    screenshot = driver.get_screenshot_as_png()
+                except Exception:
+                    screenshot = b""
 
         rendered_html = driver.page_source or ""
         print(
             f"    [BROWSER] Network capture: "
             f"{len(network_responses)} respons; "
             f"year={select_year or '-'}; "
-            f"selection={selection_method}"
+            f"selection={selection_method}; "
+            f"province={select_province or '-'} "
+            f"({province_selection_method})"
         )
-        return rendered_html, network_responses, screenshot
+        return (
+            rendered_html,
+            network_responses,
+            screenshot,
+            table_pages,
+            pagination_complete,
+        )
 
     return _run_with_chrome(operation, "Render dan capture network")
 
@@ -714,8 +1103,8 @@ def extract_browser(
             read_html_options["decimal"] = decimal
         if thousands is not None:
             read_html_options["thousands"] = thousands
-        frames = pd.read_html(
-            StringIO(html),
+        frames = read_html_dataframes(
+            html,
             **read_html_options,
         )
     except Exception:

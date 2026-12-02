@@ -178,25 +178,23 @@ def _run_tbc(ctx: AdapterContext):
     )
 
 
-def _run_iklhd(ctx: AdapterContext):
-    from sources.satudata_source import scrape_iklhd
+def _run_satudata_iklh(ctx: AdapterContext):
+    from engine.instructions import parse_instruction
+    from sources.satudata_api import scrape_satudata_iklh
 
-    return scrape_iklhd(
-        url=ctx.url,
-        tahun=ctx.tahun,
-        description=ctx.description,
-        wilayah=ctx.wilayah,
+    # Samakan pembentukan instruksi dengan router.scrape_source_auto().
+    # Adapter IKLH memerlukan target_wilayahs untuk memisahkan data
+    # provinsi dan kabupaten/kota.
+    instruction = parse_instruction(
+        ctx.description,
+        default_wilayah=ctx.wilayah,
     )
 
-
-def _run_iklh(ctx: AdapterContext):
-    from sources.iklh_source import scrape_iklh
-
-    return scrape_iklh(
+    return scrape_satudata_iklh(
         url=ctx.url,
         tahun=ctx.tahun,
+        instruction=instruction,
         description=ctx.description,
-        wilayah=ctx.wilayah,
     )
 
 
@@ -226,17 +224,6 @@ def _run_ikub(ctx: AdapterContext):
     from sources.ikub_source import scrape_ikub
 
     return scrape_ikub(
-        url=ctx.url,
-        tahun=ctx.tahun,
-        description=ctx.description,
-        wilayah=ctx.wilayah,
-    )
-
-
-def _run_tst(ctx: AdapterContext):
-    from sources.tst_source import scrape_tst
-
-    return scrape_tst(
         url=ctx.url,
         tahun=ctx.tahun,
         description=ctx.description,
@@ -432,44 +419,13 @@ ADAPTERS: tuple = (
         prefer_direct=True,
     ),
     AdapterSpec(
-        name="iklhd",
-        clauses=(
-            Clause(url_contains=("satudata.kemenlh.go.id",)),
-            # Nama "...Lingkungan Hidup Daerah" / kode "iklhd" sering
-            # dipakai untuk indikator yang Sumber_1-nya di Open Data
-            # Kalsel (bukan satudata.kemenlh). URL non-satudata harus
-            # jatuh ke adapter iklh (scrape_iklh), bukan scrape_iklhd
-            # yang slug-nya tidak ada di portal satudata.
-            Clause(
-                name_contains=("indeks kualitas lingkungan hidup daerah",),
-                url_not_contains=("opendata.kalselprov.go.id",),
-            ),
-            Clause(
-                desc_contains=("iklhd",),
-                url_not_contains=("opendata.kalselprov.go.id",),
-            ),
-        ),
-        run=_run_iklhd,
-    ),
-    AdapterSpec(
-        name="iklh",
+        name="satudata_iklh",
         clauses=(
             Clause(
-                name_contains=("indeks kualitas lingkungan hidup",)
-            ),
-            Clause(
-                desc_contains=(
-                    "iklh",
-                    "indeks kualitas lingkungan hidup",
-                )
-            ),
-            Clause(
-                url_contains=(
-                    "b43f5eef-565f-43f8-9f80-0aa9e0c079eb",
-                )
+                url_contains=("satudata.kemenlh.go.id",),
             ),
         ),
-        run=_run_iklh,
+        run=_run_satudata_iklh,
     ),
     # IPKK SEBELUM IPK: singkatan "IPK" juga cocok dengan "IPKK";
     # pastikan indikator keluarga tidak tertangkap oleh adapter
@@ -504,21 +460,6 @@ ADAPTERS: tuple = (
         ),
         run=_run_ikub,
     ),
-    AdapterSpec(
-        name="tst",
-        clauses=(
-            Clause(
-                text_contains=(
-                    "timbulan sampah",
-                    "fasilitas pengolahan sampah",
-                )
-            ),
-            Clause(url_contains=("sampahnasional",)),
-            Clause(desc_contains=("tst",)),
-        ),
-        run=_run_tst,
-    ),
-
     # ================================================================
     # Modul legacy (folder legacy_indicators/).
     # ================================================================
@@ -616,6 +557,13 @@ def _legacy_path(path):
 
 def _ok(value, source):
     default_url = pop_default_used()
+
+    # Beberapa adapter API mengembalikan ExtractionResult lengkap.
+    # Jangan membungkusnya lagi sebagai value di dalam ExtractionResult baru.
+    if isinstance(value, ExtractionResult):
+        if default_url:
+            value.evidence = list(value.evidence or []) + [f"used_default={default_url}"]
+        return value
 
     message = "Menggunakan source parser stabil."
     evidence = []

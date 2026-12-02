@@ -124,6 +124,25 @@ def parse_instruction(
             targets = [default_wilayah or DEFAULT_WILAYAH]
             explicit_scope = "PROV" if targets == [KALSEL_WILAYAHS[0]] else "SPECIFIC"
 
+    # SIPSN indikator Timbulan Sampah Terolah menampilkan data
+    # Kalimantan Selatan pada level kabupaten/kota; tidak ada baris
+    # agregat provinsi. Karena itu target provinsi dikeluarkan dari
+    # daftar output, tetapi filter provinsi tetap ditangani discovery.
+    normalized_indicator = re.sub(r"\s+", " ", lower)
+    is_sipsn_tst = (
+        "timbulan sampah terolah" in normalized_indicator
+        and "fasilitas pengolahan sampah" in normalized_indicator
+    )
+    # Pada indikator SIPSN ini, tabel memang tidak menyediakan agregat
+    # provinsi. Untuk permintaan multiwilayah (ALL), keluarkan target provinsi
+    # dan ambil kabupaten/kota saja. Namun, jangan mengubah permintaan satu
+    # wilayah menjadi 13 wilayah: pilihan Kab. Banjar harus tetap menghasilkan
+    # satu nilai, sedangkan permintaan Prov. Kalsel tetap harus divalidasi
+    # sebagai agregat provinsi (dan gagal secara jujur bila barisnya tidak ada).
+    if is_sipsn_tst and explicit_scope == "ALL":
+        targets = KALSEL_WILAYAHS[1:]
+        explicit_scope = "KABKOTA"
+
     tokens = re.findall(r"[a-zA-Z0-9]+", lower)
     terms = []
     for token in tokens:

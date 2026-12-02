@@ -1,14 +1,10 @@
-from io import StringIO
-
-import pandas as pd
-
-from engine.tabular import extract_from_dataframes
+from engine.tabular import extract_from_dataframes, read_html_dataframes
 
 
 def extract_html(payload, instruction, tahun):
     html = payload.content.decode("utf-8", errors="replace")
     try:
-        frames = pd.read_html(StringIO(html))
+        frames = read_html_dataframes(html)
     except Exception:
         frames = []
 

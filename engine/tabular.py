@@ -1,4 +1,5 @@
 import re
+from io import StringIO
 from typing import Iterable
 
 import pandas as pd
@@ -16,6 +17,12 @@ REGION_HINTS = {
     "kab/kota", "kabupaten/kota", "daerah", "dati1", "dati2",
 }
 YEAR_HINTS = {"tahun", "year", "periode", "period"}
+_EUROPEAN_NUMBER_RE = re.compile(
+    r"(?<!\d)\d{1,3}(?:\.\d{3})+,\d+(?!\d)"
+)
+_US_NUMBER_RE = re.compile(
+    r"(?<!\d)\d{1,3}(?:,\d{3})+\.\d+(?!\d)"
+)
 
 # Term metric yang terlalu umum muncul di halaman mana pun (judul dokumen,
 # narasi pembuka). Kehadiran saja di context TIDAK cukup bukti bahwa tabel
@@ -39,6 +46,27 @@ def _specific_metric_terms(terms):
         if norm not in specific:
             specific.append(norm)
     return specific
+
+
+def read_html_dataframes(html, decimal=None, thousands=None):
+    """Read HTML tables while preserving the number format used in the page."""
+    text = str(html or "")
+    options = {}
+
+    if decimal is not None or thousands is not None:
+        if decimal is not None:
+            options["decimal"] = decimal
+        if thousands is not None:
+            options["thousands"] = thousands
+    else:
+        european_numbers = len(_EUROPEAN_NUMBER_RE.findall(text))
+        us_numbers = len(_US_NUMBER_RE.findall(text))
+        if european_numbers > us_numbers and european_numbers:
+            options.update(decimal=",", thousands=".")
+        elif us_numbers:
+            options.update(decimal=".", thousands=",")
+
+    return pd.read_html(StringIO(text), **options)
 
 
 def _frame_metric_relevant(context: str, columns, terms) -> bool:
@@ -170,8 +198,25 @@ def _metric_score(
     column: str,
     terms: list[str],
     context: str = "",
+    raw_instruction: str = "",
 ) -> float:
     c = normalize_text(column)
+    raw = normalize_text(raw_instruction)
+
+    # Definisi khusus indikator SIPSN 42.c.1 yang telah diverifikasi:
+    # "Timbulan Sampah Terolah di Fasilitas Pengolahan Sampah (%)"
+    # menggunakan kolom "% Sampah Terkelola (B+C)/A", bukan
+    # "% Penanganan Sampah (C/A)".
+    is_sipsn_managed_waste = (
+        "timbulan sampah terolah" in raw
+        and "fasilitas pengolahan sampah" in raw
+    )
+    if is_sipsn_managed_waste:
+        if "sampah terkelola" in c and "b+c" in c:
+            return 2.0
+        if "penanganan sampah" in c or "recycling rate" in c:
+            return -1.0
+
     if not terms:
         return 0.25
 
@@ -189,6 +234,64 @@ def _metric_score(
     column_score = score_text(c)
     context_score = score_text(normalize_text(context))
     return max(column_score, context_score)
+
+
+def _unit_score(column: str, instruction: "Instruction") -> float:
+    """Prefer columns whose displayed unit matches the requested measure."""
+    raw_instruction = str(instruction.raw or "").lower()
+    normalized_column = normalize_text(column)
+
+    wants_percent = bool(
+        re.search(
+            r"%|\bpercent(?:age)?\b|\bpersen(?:tase)?\b",
+            raw_instruction,
+        )
+    )
+    if not wants_percent:
+        return 0.0
+
+    if re.search(r"%|\bpercent(?:age)?\b|\bpersen(?:tase)?\b", normalized_column):
+        return 1.0
+
+    if re.search(
+        r"\b(?:ton|tonne|kg|kilogram|gram|liter|litre|m3|m³)\b",
+        normalized_column,
+    ):
+        return -1.0
+
+    return 0.0
+
+
+def _province_level_rows(
+    frame: pd.DataFrame,
+    work: pd.DataFrame,
+    target: str,
+) -> pd.DataFrame:
+    """Avoid treating child-region rows as a province-level aggregate."""
+    province_columns = _find_columns(frame, {"provinsi", "province"})
+    subregion_columns = _find_columns(
+        frame,
+        {"kabupaten", "kab/kota", "kota"},
+    )
+    subregion_columns = [
+        column
+        for column in subregion_columns
+        if column not in province_columns
+    ]
+    if not province_columns or not subregion_columns:
+        return work
+
+    aggregate_rows = pd.Series(True, index=work.index)
+    aggregate_labels = {"", "-", "nan", "none", "total", "jumlah"}
+
+    for column in subregion_columns:
+        labels = work[column].astype(str).map(normalize_region)
+        aggregate_rows &= (
+            labels.isin(aggregate_labels)
+            | labels.map(lambda label: regions_match(label, target))
+        )
+
+    return work[aggregate_rows]
 
 
 def _numeric_series(series: pd.Series) -> pd.Series:
@@ -212,7 +315,8 @@ def _numeric_series(series: pd.Series) -> pd.Series:
         elif "," in text:
             text = text.replace(".", "").replace(",", ".")
         elif "." in text:
-            text = text.replace(".", "")
+            if re.fullmatch(r"\d{1,3}(?:\.\d{3})+", text):
+                text = text.replace(".", "")
 
         try:
             return float(text)
@@ -256,9 +360,16 @@ def extract_from_dataframes(
         ):
             continue
         for col in df.columns:
+            if col in year_cols and col not in year_header_cols:
+                continue
+
             numeric = _numeric_series(df[col])
             ratio = numeric.notna().mean()
             if ratio >= 0.35:
+                unit_score = _unit_score(col, instruction)
+                if unit_score < 0:
+                    continue
+
                 numeric_candidates.append(
                     (
                         col,
@@ -267,7 +378,9 @@ def extract_from_dataframes(
                             col,
                             instruction.metric_terms,
                             metric_context,
+                            instruction.raw,
                         ),
+                        unit_score,
                     )
                 )
 
@@ -291,13 +404,14 @@ def extract_from_dataframes(
                 -is_region,
                 is_year_header,
                 is_year,
+                -item[3],
                 -item[2],
                 col,
             )
 
         numeric_candidates.sort(key=_candidate_rank)
 
-        for value_col, numeric_series, metric_score in numeric_candidates:
+        for value_col, numeric_series, metric_score, unit_score in numeric_candidates:
             col_year = _extract_year_from_column(value_col)
             if col_year and col_year != int(tahun):
                 continue
@@ -406,12 +520,22 @@ def extract_from_dataframes(
                         found_value = total_row_value
 
                     if found_value is None:
+                        target_work = (
+                            _province_level_rows(df, work, target)
+                            if is_prov
+                            else work
+                        )
+                        # Untuk target provinsi, semua pencocokan harus
+                        # dilakukan pada target_work yang sudah membuang
+                        # baris kab/kota. Kolom Provinsi boleh dipakai hanya
+                        # setelah filter ini, sehingga label induk yang
+                        # berulang pada baris kab/kota tidak dianggap agregat.
                         for col in region_cols:
-                            labels = work[col].astype(str)
+                            labels = target_work[col].astype(str)
                             exact_mask = labels.map(
                                 lambda label: regions_match(label, target)
                             )
-                            exact = work[exact_mask]
+                            exact = target_work[exact_mask]
 
                             if exact.empty:
                                 # Fallback konservatif untuk label dengan
@@ -428,8 +552,12 @@ def extract_from_dataframes(
                                     regex=True,
                                     na=False,
                                 )
-                                mask = mask & ~ambiguous_by_col[col]
-                                exact = work[mask]
+                                ambiguous_mask = ambiguous_by_col[col].reindex(
+                                    target_work.index,
+                                    fill_value=False,
+                                )
+                                mask = mask & ~ambiguous_mask
+                                exact = target_work[mask]
 
                             if not exact.empty:
                                 values = exact["__value__"].dropna()
@@ -463,10 +591,21 @@ def extract_from_dataframes(
                 else:
                     continue
 
+            missing_regions = [
+                target
+                for target in instruction.target_wilayahs
+                if target not in region_values
+            ]
             confidence = min(
                 1.0,
-                0.30 + metric_score * 0.35 + year_conf + region_conf,
+                0.30
+                + max(unit_score, 0.0) * 0.10
+                + metric_score * 0.35
+                + year_conf
+                + region_conf,
             )
+            # Wilayah yang memang tidak memiliki record dibiarkan kosong.
+            # Kelengkapan pagination divalidasi terpisah di discovery layer.
 
             candidate = ExtractionResult(
                 status="SUCCESS",
@@ -480,11 +619,20 @@ def extract_from_dataframes(
                 ),
                 confidence=confidence,
                 source_type=source_type,
-                message=f"Table {frame_index + 1}, kolom '{value_col}'",
+                message=(
+                    f"Table {frame_index + 1}, kolom '{value_col}'"
+                    if not missing_regions
+                    else (
+                        f"Table {frame_index + 1}, kolom '{value_col}'; "
+                        f"{len(missing_regions)} wilayah belum ditemukan"
+                    )
+                ),
                 evidence=[
                     f"value_column={value_col}",
                     f"metric_score={metric_score:.2f}",
+                    f"unit_score={unit_score:.2f}",
                     f"regions={len(region_values)}",
+                    f"missing_regions={len(missing_regions)}",
                 ],
             )
 

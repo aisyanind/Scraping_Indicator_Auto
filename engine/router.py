@@ -83,6 +83,17 @@ def _normalize_status(result: ExtractionResult) -> ExtractionResult:
     return result
 
 
+def _has_missing_regions(result: ExtractionResult) -> bool:
+    for evidence in result.evidence or []:
+        if not evidence.startswith("missing_regions="):
+            continue
+        try:
+            return int(evidence.split("=", 1)[1]) > 0
+        except ValueError:
+            return False
+    return False
+
+
 def _is_bps_url(url):
     """Deteksi apakah URL dari domain BPS."""
     try:
@@ -90,6 +101,17 @@ def _is_bps_url(url):
         return "bps.go.id" in host
     except Exception:
         return False
+
+
+def _is_satudata_dataset_url(url):
+    try:
+        parsed = urlparse(str(url or ""))
+        host = (parsed.hostname or "").lower()
+        path = parsed.path.lower()
+        return host.endswith("kemenlh.go.id") and "/dataset/" in path
+    except Exception:
+        return False
+
 
 def _try_bps_api(
     url,
@@ -550,6 +572,28 @@ def scrape_source_auto(
         if bps_api_result is not None and bps_api_result.status == STATUS_SUKSES and bps_api_result.value:
             return bps_api_result
 
+    # ======================================================
+    # PRIORITAS 2: SATU DATA KLH API (IKLH)
+    # ======================================================
+    if _is_satudata_dataset_url(url) and (
+        "iklh" in str(url or "").casefold()
+        or "iklh" in str(nama_indikator or description or "").casefold()
+        or "indeks kualitas lingkungan hidup" in str(description or "").casefold()
+    ):
+        from sources.satudata_api import scrape_satudata_iklh
+
+        print("    [SATUDATA-API] Memulai pengambilan IKLH melalui API...")
+        satudata_result = scrape_satudata_iklh(
+            url=url,
+            tahun=tahun,
+            instruction=instruction,
+            description=description,
+        )
+        # URL dataset IKLH diproses khusus; jangan lanjut ke HTML/manual
+        # jika API gagal agar status dan sumber kegagalannya transparan.
+        if satudata_result is not None:
+            return _normalize_status(satudata_result)
+
     # Untuk halaman BPS: selalu bawa ?year=<tahun> supaya payload
     # benar-benar data tahun yang diminta (bukan tahun default).
     fetch_url = url
@@ -688,13 +732,27 @@ def scrape_source_auto(
     # Halaman HTML biasa sering hanya menjadi katalog/viewer yang memuat
     # link PDF atau endpoint data. Beri discovery kesempatan sebelum
     # fallback generic yang hanya membaca isi HTML langsung.
-    if generic.status == "NEED_PARSER" and payload.kind == "html":
+    if (
+        payload.kind == "html"
+        and (
+            generic.status == "NEED_PARSER"
+            or _has_missing_regions(generic)
+        )
+    ):
         discovered = extract_discovery(
             payload,
             instruction,
             int(tahun),
         )
         if discovered.status in {"SUCCESS", "REVIEW"}:
+            return _normalize_status(discovered)
+        if (
+            discovered.status == "LINK_TIDAK_LENGKAP"
+            and any(
+                evidence.startswith("discovery_link_timeouts=")
+                for evidence in discovered.evidence
+            )
+        ):
             return _normalize_status(discovered)
 
     # Fallback terakhir: generic auto extractor untuk URL manapun.

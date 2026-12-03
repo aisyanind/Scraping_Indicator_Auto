@@ -399,8 +399,10 @@ ADAPTERS: tuple = (
         clauses=(
             Clause(text_contains=("angka kematian ibu",)),
             Clause(desc_regex=(r"(^|[^a-z])aki([^a-z]|$)",)),
+            Clause(extra=lambda ctx: bool(re.search(r"(^|[^a-z])aki([^a-z]|$)", ctx.lower_nama))),
         ),
         run=_run_aki,
+        prefer_direct=True,
     ),
     AdapterSpec(
         name="tbc",

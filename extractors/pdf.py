@@ -17,6 +17,8 @@ _CORRUPTED_PATTERNS = [
     re.compile(r":\s*\d+[\s\S]{0,30}(?:kunjungan|penumpang|orang)", re.IGNORECASE),
     re.compile(r"m-to-m\s+\d", re.IGNORECASE),
     re.compile(r"\d+[.,]\d+%", re.IGNORECASE),
+    # Tambahan: tolak label grafik/gambar/sumber yang terbaca sebagai header kolom
+    re.compile(r"^(?:gambar|grafik|bagan|peta|sumber|catatan)\s*\d*", re.IGNORECASE),
 ]
 
 
@@ -41,9 +43,15 @@ def _clean_table(table):
 
     header = [str(x or "").strip() for x in table[0]]
 
+    # Tolak jika lebih dari separuh header rusak/kosong, atau kolom nilai tidak punya nama
     corrupted_count = sum(1 for h in header if _is_corrupted_column(h))
-    if corrupted_count > len(header) * 0.5:
+    if corrupted_count >= len(header) * 0.5:
         return None
+
+    # Tolak tabel yang memiliki header teks grafik/gambar di kolom mana pun
+    for h in header:
+        if re.match(r"^(?:gambar|grafik|bagan|peta)\b", h, re.IGNORECASE):
+            return None
 
     rows = table[1:]
     try:

@@ -150,17 +150,19 @@ def _get_pdf_links(source_url):
             page_url,
         )
 
-        if not page_links:
+        new_links_count = 0
+        for link in page_links:
+            if link not in semua:
+                semua.append(link)
+                new_links_count += 1
+
+        if new_links_count == 0:
             consecutive_empty += 1
         else:
             consecutive_empty = 0
 
-        for link in page_links:
-            if link not in semua:
-                semua.append(link)
-
-        # Setelah beberapa halaman kosong berturut-turut, hentikan scan.
-        if page >= 3 and consecutive_empty >= 3:
+        # Hentikan segera jika 2 halaman berturut-turut tidak menambah link baru.
+        if consecutive_empty >= 2:
             break
 
     if not semua:
@@ -212,11 +214,9 @@ def _get_report_year(url, fallback_year=None):
 def _extract_aki_by_year(pdf):
     values = {}
 
-    # Mempertahankan pola sumber lama: angka AKI per 100.000 kelahiran hidup.
     pattern = re.compile(
-        r"(?:pada|tahun)\s+(20\d{2}).{0,180}?"
-        r"(?:mencapai|sebesar)\s+"
-        r"(\d+(?:[.,]\d+)?)\s+per\s+100\.000",
+        r"(?:tahun\s+)?(20\d{2})\b.{0,180}?"
+        r"(\d+(?:[.,]\d+)?)\s*per\s*100\.000",
         re.IGNORECASE | re.DOTALL,
     )
 
@@ -241,16 +241,30 @@ def _extract_aki_by_year(pdf):
             normalized = " ".join(text.split())
 
             for match in pattern.finditer(normalized):
-                year = int(match.group(1))
-                value = float(
-                    match.group(2).replace(",", ".")
-                )
+                # Cek konteks 250 karakter sebelum dan 80 karakter sesudah match
+                ctx_start = max(0, match.start() - 250)
+                ctx_end = min(len(normalized), match.end() + 80)
+                wide_context = normalized[ctx_start:ctx_end].lower()
 
-                values[year] = (
-                    int(value)
-                    if value.is_integer()
-                    else value
-                )
+                # Tolak angka target nasional / RPJMN / Renstra (seperti 183)
+                if any(
+                    word in wide_context
+                    for word in ("target", "rpjmn", "renstra", "nasional")
+                ):
+                    continue
+
+                year = int(match.group(1))
+                value = float(match.group(2).replace(",", "."))
+                if value < 30:
+                    continue
+
+                if year not in values:
+                    parsed = int(value) if value.is_integer() else value
+                    values[year] = parsed
+                    print(
+                        f"    [AKI AUTO] Match hal.{page_number} "
+                        f"tahun={year} nilai={parsed} | '{match.group(0)[:90]}'"
+                    )
 
     return values
 
@@ -404,6 +418,15 @@ def _build_all_data(source_url, requested_year=None):
             )
             continue
 
+        # Jika ada banyak PDF di katalog dan requested_year diketahui,
+        # hanya proses edisi tahun target atau 1 tahun setelahnya (data pembanding).
+        if (
+            len(pdf_links) > 1
+            and requested_year is not None
+            and report_year not in (int(requested_year), int(requested_year) + 1)
+        ):
+            continue
+
         print(
             f"    [AKI AUTO] Proses Profil Kesehatan "
             f"{report_year}"
@@ -464,17 +487,19 @@ def _build_all_data(source_url, requested_year=None):
 
 
 def _get_all_data(source_url, requested_year=None):
-    cache_key = str(source_url or "").strip()
-
-    if not cache_key:
+    clean_url = str(source_url or "").strip()
+    if not clean_url:
         raise RuntimeError("URL sumber AKI kosong.")
+
+    cache_key = f"{clean_url}::{requested_year or 'all'}"
 
     with _AKI_LOCK:
         if cache_key in _ALL_DATA_CACHE:
             return _ALL_DATA_CACHE[cache_key]
 
+        # Pastikan yang dikirim ke _build_all_data adalah clean_url (bukan cache_key)
         data = _build_all_data(
-            cache_key,
+            clean_url,
             requested_year=requested_year,
         )
 

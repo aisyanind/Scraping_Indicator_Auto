@@ -33,13 +33,49 @@ GENERIC_METRIC_TERMS = {
     "awal", "akhir",
 }
 
+UNIT_NOISE_TERMS = {
+    "per", "kelahiran", "hidup", "penduduk", "jiwa", "kasus", "orang",
+    "hari", "bulan", "persen", "indeks", "1000", "10000", "100000",
+    "10.000", "100.000", "1.000",
+}
+
+BUILTIN_INDICATOR_ALIASES = {
+    "angka kematian ibu": ["aki", "kematian ibu", "maternal mortality"],
+    "angka kematian bayi": ["akb", "kematian bayi", "infant mortality"],
+    "tuberkulosis": ["tbc", "tb", "tb paru"],
+}
+
+
+def _clean_metric_terms(terms: list[str]) -> list[str]:
+    cleaned = []
+    for t in terms or []:
+        norm = normalize_text(t)
+        if not norm or norm in UNIT_NOISE_TERMS:
+            continue
+        if re.fullmatch(r"[\d.,]+", norm):
+            continue
+        if norm not in cleaned:
+            cleaned.append(norm)
+    return cleaned
+
+
+def _expand_aliases(terms: list[str]) -> list[str]:
+    expanded = list(terms)
+    joined = " ".join(terms)
+    for phrase, aliases in BUILTIN_INDICATOR_ALIASES.items():
+        if phrase in joined:
+            for alias in aliases:
+                if alias not in expanded:
+                    expanded.append(alias)
+    return expanded
+
 
 def _specific_metric_terms(terms):
     """Term metric yang bersifat khas indikator (bukan kata generik/angka)."""
     specific = []
     for term in terms or []:
         norm = normalize_text(term)
-        if not norm or norm in GENERIC_METRIC_TERMS:
+        if not norm or norm in GENERIC_METRIC_TERMS or norm in UNIT_NOISE_TERMS:
             continue
         if re.fullmatch(r"[\d.,]+", norm):
             continue
@@ -90,13 +126,10 @@ def _frame_metric_relevant(context: str, columns, terms) -> bool:
     if not haystack:
         return True
 
-    for raw_term in terms or []:
-        norm_term = normalize_text(raw_term)
-        if norm_term not in specific:
-            continue
+    for norm_term in _expand_aliases(specific):
         candidates = [norm_term] + [
             normalize_text(syn)
-            for syn in METRIC_SYNONYMS.get(raw_term, [])
+            for syn in METRIC_SYNONYMS.get(norm_term, [])
         ]
         if any(candidate and candidate in haystack for candidate in candidates):
             return True
@@ -203,6 +236,9 @@ def _metric_score(
     c = normalize_text(column)
     raw = normalize_text(raw_instruction)
 
+    if not c or re.fullmatch(r"_+\d*", c):
+        return 0.0
+
     # Definisi khusus indikator SIPSN 42.c.1 yang telah diverifikasi:
     # "Timbulan Sampah Terolah di Fasilitas Pengolahan Sampah (%)"
     # menggunakan kolom "% Sampah Terkelola (B+C)/A", bukan
@@ -217,23 +253,32 @@ def _metric_score(
         if "penanganan sampah" in c or "recycling rate" in c:
             return -1.0
 
-    if not terms:
+    effective_terms = _expand_aliases(_clean_metric_terms(terms))
+    if not effective_terms:
         return 0.25
 
     def score_text(text):
         hits = 0.0
-        for term in terms:
-            if term in text:
-                hits += 1
+        for term in effective_terms:
+            if re.search(rf"(?<!\w){re.escape(term)}(?!\w)", text):
+                hits += 1.0
                 continue
             synonyms = METRIC_SYNONYMS.get(term, [])
-            if any(syn in text for syn in synonyms):
-                hits += 0.7
-        return hits / max(len(terms), 1)
+            if any(
+                re.search(rf"(?<!\w){re.escape(normalize_text(syn))}(?!\w)", text)
+                for syn in synonyms
+            ):
+                hits += 0.8
+        return min(1.0, hits / max(len(effective_terms), 1))
 
     column_score = score_text(c)
     context_score = score_text(normalize_text(context))
-    return max(column_score, context_score)
+
+    is_year_col = bool(re.fullmatch(r"20\d{2}", c))
+    if column_score == 0.0 and not is_year_col:
+        return context_score * 0.35
+
+    return max(column_score, context_score * 0.90)
 
 
 def _unit_score(column: str, instruction: "Instruction") -> float:
@@ -434,6 +479,10 @@ def extract_from_dataframes(
                     year_conf = 0.20
                 else:
                     continue
+            elif year_conf == 0.0 and str(int(tahun)) in metric_context:
+                # Dokumen edisi satu tahun menyebut tahun target di teks/judul
+                # halaman meski tabel tidak memiliki kolom tahun terpisah.
+                year_conf = 0.15
 
             region_values = {}
             region_conf = 0.0

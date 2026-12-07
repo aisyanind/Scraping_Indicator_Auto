@@ -197,6 +197,22 @@ def _run_satudata_iklh(ctx: AdapterContext):
         description=ctx.description,
     )
 
+def _run_opendata_kalsel(ctx: AdapterContext):
+    from engine.instructions import parse_instruction
+    from sources.opendata_kalsel import scrape_opendata_kalsel
+
+    instruction = parse_instruction(
+        ctx.description,
+        default_wilayah=ctx.wilayah,
+    )
+
+    return scrape_opendata_kalsel(
+        url=ctx.url,
+        tahun=ctx.tahun,
+        description=ctx.description,
+        wilayah=ctx.wilayah,
+        instruction=instruction,
+    )
 
 def _run_ipkk(ctx: AdapterContext):
     from sources.ipkk_source import scrape_ipkk
@@ -429,6 +445,18 @@ ADAPTERS: tuple = (
         ),
         run=_run_satudata_iklh,
     ),
+
+    AdapterSpec(
+        name="opendata_kalsel",
+        clauses=(
+            Clause(
+                url_contains=("opendata.kalselprov.go.id",),
+            ),
+        ),
+        run=_run_opendata_kalsel,
+        prefer_direct=True,
+    ),
+
     # IPKK SEBELUM IPK: singkatan "IPK" juga cocok dengan "IPKK";
     # pastikan indikator keluarga tidak tertangkap oleh adapter
     # Pembangunan Kebudayaan.

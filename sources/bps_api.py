@@ -298,21 +298,41 @@ class BPSAPI:
             raise BPSAPIError("ID URL opaque dan slug judul tidak tersedia.")
 
         scored = []
+        slug_norm = self.normalize_text(slug)
         requested_norm = self.normalize_text(requested_title)
-        wants_percentage = bool(re.search(r"%|\bpersen(?:tase)?\b|\btingkat\b", str(requested_title or ""), re.I))
-        wants_count = bool(re.search(r"\bjumlah\b|\btotal\b", requested_norm))
+        is_composite_ratio = bool(re.search(r"\b(?:rasio|per kapita|terhadap)\b", requested_norm))
+        wants_percentage = (
+            not is_composite_ratio
+            and bool(re.search(r"%|\bpersen(?:tase)?\b|\btingkat\b", str(requested_title or ""), re.I))
+        )
+        wants_count = (
+            not is_composite_ratio
+            and bool(re.search(r"\bjumlah\b|\btotal\b", requested_norm))
+        )
         for item in self.load_catalog()["indicators"]:
             title = item.get("title", "")
             url_score = self._title_match_score(slug, title)
             if url_score < 0.48:
                 continue
             score = url_score
-            if requested_norm:
+            title_norm = self.normalize_text(title)
+
+            # Penalti jika katalog memuat pendekatan/dimensi berbeda dari slug URL.
+            for qualifier in (
+                "distribusi",
+                "laju pertumbuhan",
+                "triwulanan",
+                "pengeluaran",
+                "konstan",
+                "per kapita",
+                "kabupaten kota",
+            ):
+                if qualifier in title_norm and qualifier not in slug_norm:
+                    score -= 0.25
+
+            if requested_norm and not is_composite_ratio:
                 request_score = self._title_match_score(requested_title, title)
                 score = 0.72 * url_score + 0.28 * request_score
-                title_norm = self.normalize_text(title)
-                # Use the explicit requested measure only to resolve candidates
-                # already supported by the URL slug; never use it as a URL-less alias.
                 if wants_percentage:
                     score += 0.18 if "persentase" in title_norm or "persen" in title_norm else -0.12
                     if "jumlah" in title_norm or "garis kemiskinan" in title_norm:

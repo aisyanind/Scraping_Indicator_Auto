@@ -214,6 +214,23 @@ def _run_opendata_kalsel(ctx: AdapterContext):
         instruction=instruction,
     )
 
+def _run_djpk_apbd(ctx: AdapterContext):
+    from engine.instructions import parse_instruction
+    from sources.djpk_apbd import scrape_djpk_apbd
+
+    instruction = parse_instruction(
+        ctx.description,
+        default_wilayah=ctx.wilayah,
+    )
+
+    return scrape_djpk_apbd(
+        url=ctx.url,
+        tahun=ctx.tahun,
+        description=ctx.description,
+        wilayah=ctx.wilayah,
+        instruction=instruction,
+    )
+
 def _run_ipkk(ctx: AdapterContext):
     from sources.ipkk_source import scrape_ipkk
 
@@ -454,6 +471,16 @@ ADAPTERS: tuple = (
             ),
         ),
         run=_run_opendata_kalsel,
+        prefer_direct=True,
+    ),
+    AdapterSpec(
+        name="djpk_apbd",
+        clauses=(
+            Clause(
+                url_contains=("djpk.kemenkeu.go.id",),
+            ),
+        ),
+        run=_run_djpk_apbd,
         prefer_direct=True,
     ),
 

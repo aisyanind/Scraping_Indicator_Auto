@@ -197,7 +197,7 @@ def normalize_category_annual_data(
     """
     if not isinstance(payload, dict) or payload.get('status') != 'OK' or payload.get('data-availability') != 'available':
         raise BPSNormalizationError('Respons API BPS tidak tersedia atau tidak valid.')
-    if normalize_unit_key(payload.get('labelvervar')) != 'lapangan usaha':
+    if 'lapangan usaha' not in normalize_unit_key(payload.get('labelvervar')):
         raise BPSNormalizationError('Dimensi vervar bukan Lapangan Usaha.')
 
     if target_regions:
@@ -210,7 +210,6 @@ def normalize_category_annual_data(
         region_name = province_name
 
     # Resolve a category from the requested metric and actual BPS labels.
-    # No handwritten alias mappings or fallback to a random category.
     request = ' '.join(re.findall(r'[a-z0-9]+', str(requested_metric).casefold()))
     candidates = []
     for category in payload.get('vervar') or []:
@@ -218,27 +217,65 @@ def normalize_category_annual_data(
         normalized_label = ' '.join(re.findall(r'[a-z0-9]+', label.casefold()))
         if normalized_label and normalized_label in request:
             candidates.append(category)
+
+    # Jika tidak menyebut sub-sektor spesifik tetapi meminta total PDRB, ambil baris agregat PDRB.
+    if not candidates and re.search(r'\b(?:pdrb|produk domestik regional bruto)\b', request):
+        for category in payload.get('vervar') or []:
+            label = re.sub(r'^\s*[A-Z](?:,[A-Z])*\.\s*', '', str(category.get('label') or ''))
+            normalized_label = ' '.join(re.findall(r'[a-z0-9]+', label.casefold()))
+            if normalized_label in {'produk domestik regional bruto', 'pdrb', 'jumlah', 'total'}:
+                candidates.append(category)
+
     if len(candidates) != 1:
         raise BPSNormalizationError('Kategori lapangan usaha tidak ditemukan secara unik dalam nama indikator.')
 
-    annual_periods = [x for x in (payload.get('turtahun') or []) if normalize_unit_key(x.get('label')) in ('jumlah', 'total')]
+    turtahun_items = payload.get('turtahun') or []
+    annual_periods = [x for x in turtahun_items if normalize_unit_key(x.get('label')) in ('jumlah', 'total')]
+    if not annual_periods and len(turtahun_items) == 1:
+        single_label = normalize_unit_key(turtahun_items[0].get('label'))
+        if not re.search(
+            r'\b(?:triwulan|kuartal|semester|januari|februari|maret|april|mei|juni|juli|agustus|september|oktober|november|desember)\b',
+            single_label,
+        ):
+            annual_periods = turtahun_items
     if len(annual_periods) != 1:
         raise BPSNormalizationError('Periode tahunan Jumlah/Total tidak dapat ditentukan secara unik.')
     variable = payload.get('var') or []
     subvariables = payload.get('turvar') or []
     years = payload.get('tahun') or []
-    if len(variable) != 1 or len(subvariables) != 1 or len(years) != 1:
+    if len(variable) != 1 or len(years) != 1 or not subvariables:
         raise BPSNormalizationError('Dimensi variabel/tahun tidak tunggal; diperlukan pemilihan eksplisit.')
 
-    key = ''.join(str(x) for x in (
-        candidates[0]['val'], variable[0]['val'], subvariables[0]['val'],
+    if len(subvariables) == 1:
+        selected_subvar = subvariables[0]
+    else:
+        subvar_matches = []
+        wants_adhb = bool(re.search(r'\badhb\b|atas dasar harga berlaku', request))
+        wants_adhk = bool(re.search(r'\badhk\b|atas dasar harga konstan', request))
+        for item in subvariables:
+            sub_norm = ' '.join(re.findall(r'[a-z0-9]+', str(item.get('label') or '').casefold()))
+            if not sub_norm:
+                continue
+            if sub_norm in request:
+                subvar_matches.append(item)
+            elif wants_adhb and 'harga berlaku' in sub_norm:
+                subvar_matches.append(item)
+            elif wants_adhk and 'harga konstan' in sub_norm:
+                subvar_matches.append(item)
+        if len(subvar_matches) != 1:
+            raise BPSNormalizationError('Dimensi turunan variabel (turvar) tidak dapat ditentukan secara unik.')
+        selected_subvar = subvar_matches[0]
+
+    parts = (
+        candidates[0]['val'], variable[0]['val'], selected_subvar['val'],
         years[0]['val'], annual_periods[0]['val'],
-    ))
-    value = (payload.get('datacontent') or {}).get(key)
+    )
+    datacontent = payload.get('datacontent') or {}
+    value = next((datacontent[k] for k in _dimension_key(parts) if k in datacontent), None)
     try:
         if value is None or isinstance(value, bool):
             raise ValueError('Missing annual value')
-        numeric_value = float(value)
+        numeric_value = float(str(value).replace(',', '.'))
     except (ValueError, TypeError) as exc:
         raise BPSNormalizationError('Nilai tahunan kategori yang dipilih tidak tersedia; tidak menggunakan triwulan sebagai pengganti.') from exc
 

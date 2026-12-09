@@ -197,14 +197,18 @@ def _try_bps_api(
         # sebelumnya oleh BPSAPI melalui URL dan metadata katalog.
         # "Lapangan Usaha" pada vervar adalah kategori, bukan wilayah.
         # Baca hanya agregat tahunan provinsi yang tersedia secara eksplisit.
-        if str(result["data"].get("labelvervar", "")).strip().casefold() == "lapangan usaha":
+        if "lapangan usaha" in str(result["data"].get("labelvervar", "")).strip().casefold():
             from sources.bps_normalizer import normalize_category_annual_data
             source_title = str(indicator.get("title") or "")
             if "di provinsi kalimantan selatan" not in source_title.casefold():
                 raise ValueError("Cakupan wilayah tabel lapangan usaha belum dikenali; tidak mengasumsikan provinsi.")
+            metric_context = " | ".join(
+                part for part in (keyword, str(description or "").strip(), url_info.get("slug", ""))
+                if part
+            )
             records = normalize_category_annual_data(
                 result["data"],
-                requested_metric=keyword,
+                requested_metric=metric_context,
                 target_regions=instruction.target_wilayahs,
                 province_name="Prov. Kalimantan Selatan",
             )
